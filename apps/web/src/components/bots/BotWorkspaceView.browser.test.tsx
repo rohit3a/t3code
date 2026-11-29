@@ -161,6 +161,7 @@ vi.mock("~/state/bots", () => {
     botPlaybooksAtom: () => ({ kind: "playbooks" }),
     botsDefaultModelSelectionAtom: "bots-default-model",
     botsSettingsLoadedAtom: "bots-settings-loaded",
+    refreshBotSettings: () => undefined,
     refreshBotManageLists: (_registry: unknown, _botId: unknown, lists: ReadonlyArray<string>) => {
       fixture.refreshedKinds.push(...lists);
     },
@@ -277,6 +278,15 @@ it("re-reads a Manage tab's cached lists when the tab is shown again", async () 
   await userEvent.click(page.getByRole("tab", { name: "Playbooks" }));
   await expect.element(page.getByRole("tab", { name: "Playbooks", selected: true })).toBeVisible();
   expect(fixture.refreshedKinds).toEqual(["memory", "playbooks"]);
+
+  // Browser reads the playbooks Playbooks already keeps live, so nothing is re-read.
+  fixture.refreshedKinds.length = 0;
+  await userEvent.click(page.getByRole("tab", { name: "Browser" }));
+  await expect.element(page.getByRole("tab", { name: "Browser", selected: true })).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual([]);
+  await userEvent.click(page.getByRole("tab", { name: "Playbooks" }));
+  await expect.element(page.getByRole("tab", { name: "Playbooks", selected: true })).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual(["memory"]);
 
   fixture.refreshedKinds.length = 0;
   await userEvent.keyboard("{Escape}");
