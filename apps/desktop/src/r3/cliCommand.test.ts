@@ -94,3 +94,88 @@ it.layer(NodeServices.layer)("R3 CLI command on Windows", (it) => {
     }),
   );
 });
+
+const posixCommand = (platform: "darwin" | "linux") =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const baseDir = path.join(home, ".r3-code");
+    yield* fs.makeDirectory(path.join(baseDir, "userdata"), { recursive: true });
+    const environment = DesktopEnvironment.DesktopEnvironment.of({
+      path,
+      platform,
+      appFlavor: "r3",
+      isPackaged: true,
+      homeDirectory: home,
+      baseDir,
+      stateDir: path.join(baseDir, "userdata"),
+      desktopSettingsPath: path.join(baseDir, "userdata", "desktop-settings.json"),
+      serverRoot: path.join(home, "app", "resources", "server.asar"),
+      appImagePath: Option.none(),
+    } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
+    const command = yield* DesktopCliCommand.make.pipe(
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" }),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingPowerShell().spawner),
+    );
+    return { command, home, baseDir };
+  });
+
+it.layer(NodeServices.layer)("R3 CLI command on macOS and Linux", (it) => {
+  it.effect.each(["darwin", "linux"] as const)("never installs t3 on %s", (platform) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { command, home } = yield* posixCommand(platform);
+
+      yield* command.installOnFirstLaunch;
+      assert.isFalse((yield* command.state).supported);
+      assert.isTrue(Result.isFailure(yield* Effect.result(command.install)));
+      assert.isTrue(Result.isFailure(yield* Effect.result(command.addToPath)));
+      assert.isFalse(yield* fs.exists(path.join(home, ".local", "bin", "t3")));
+      assert.isFalse(yield* fs.exists(path.join(home, "bin", "t3")));
+    }),
+  );
+
+  it.effect("removes the t3 link an older R3 build added and keeps T3 Code's", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { command, home, baseDir } = yield* posixCommand("darwin");
+      const r3Launcher = path.join(baseDir, "bin", "t3");
+      const t3Launcher = path.join(home, ".t3", "bin", "t3");
+      for (const launcher of [r3Launcher, t3Launcher]) {
+        yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+        yield* fs.writeFileString(launcher, "#!/bin/sh\n");
+      }
+      const r3Link = path.join(home, ".local", "bin", "t3");
+      const t3Link = path.join(home, "bin", "t3");
+      yield* fs.makeDirectory(path.dirname(r3Link), { recursive: true });
+      yield* fs.makeDirectory(path.dirname(t3Link), { recursive: true });
+      yield* fs.symlink(r3Launcher, r3Link);
+      yield* fs.symlink(t3Launcher, t3Link);
+
+      yield* command.installOnFirstLaunch;
+
+      assert.isFalse(yield* fs.exists(r3Link));
+      assert.equal(yield* fs.readLink(t3Link), t3Launcher);
+      assert.isTrue(yield* fs.exists(r3Launcher));
+    }),
+  );
+
+  it.effect("leaves a plain t3 file alone", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { command, home } = yield* posixCommand("linux");
+      const file = path.join(home, ".local", "bin", "t3");
+      yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+      yield* fs.writeFileString(file, "#!/bin/sh\n");
+
+      yield* command.installOnFirstLaunch;
+
+      assert.isTrue(yield* fs.exists(file));
+    }),
+  );
+});

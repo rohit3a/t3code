@@ -80,9 +80,9 @@ export class DesktopCliCommand extends Context.Service<
 
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
-  if (r3KeepsCliCommandOffPath(environment.appFlavor, environment.platform)) {
+  if (r3KeepsCliCommandOffPath(environment.appFlavor)) {
     return DesktopCliCommand.of(
-      r3OffPathCliCommand((message) => new DesktopCliCommandError({ message })),
+      yield* r3OffPathCliCommand(environment, (message) => new DesktopCliCommandError({ message })),
     );
   }
   const fs = yield* FileSystem.FileSystem;

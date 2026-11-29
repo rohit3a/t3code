@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - the desktop resolves its base directory synchronously while building its environment.
+import * as NodeFS from "node:fs";
+
 import type { DesktopAppFlavor } from "../app/DesktopStatePaths.ts";
 
 /** A drive-letter, UNC or extended-length path: Windows spells one directory many ways. */
@@ -18,13 +21,36 @@ function segments(value: string, windows: boolean): ReadonlyArray<string> {
 /**
  * Whether `dir` names official T3 Code's home, `officialHome`. T3 Code exports its T3CODE_HOME
  * to its terminals and agents, so R3 started from one inherits it; on Windows the inherited value
- * may differ from R3's own spelling in case, separators or a trailing separator.
+ * may differ from R3's own spelling in case, separators or a trailing separator, start with an
+ * unexpanded `~`, or be a symlink to it.
  */
 export function isOfficialT3Home(dir: string, officialHome: string): boolean {
   const windows = WINDOWS_PATH.test(officialHome);
-  const left = segments(dir.trim(), windows);
-  const right = segments(officialHome, windows);
-  return left.length === right.length && left.every((segment, index) => segment === right[index]);
+  const same = (a: string, b: string) => {
+    const left = segments(a, windows);
+    const right = segments(b, windows);
+    return left.length === right.length && left.every((segment, index) => segment === right[index]);
+  };
+  const named = expandHome(dir.trim(), officialHome);
+  if (same(named, officialHome)) return true;
+  // A symlink can name T3 Code's home too, either way round.
+  const real = (value: string) => {
+    try {
+      return NodeFS.realpathSync.native(value);
+    } catch {
+      return null;
+    }
+  };
+  const realDir = real(named);
+  const realOfficial = real(officialHome);
+  return realDir !== null && realOfficial !== null && same(realDir, realOfficial);
+}
+
+/** A leading `~` is the user's home: the folder `officialHome` (`<home>/.t3`) sits in. */
+function expandHome(dir: string, officialHome: string): string {
+  if (dir !== "~" && !/^~[\\/]/.test(dir)) return dir;
+  const home = officialHome.replace(/[\\/]+[^\\/]+[\\/]*$/, "");
+  return home + dir.slice(1);
 }
 
 /**
