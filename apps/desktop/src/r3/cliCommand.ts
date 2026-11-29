@@ -31,22 +31,22 @@ const linkDirectories = (home: string, platform: NodeJS.Platform) =>
 
 /**
  * Older R3 builds linked `t3` to R3's launcher on macOS and Linux. Removes only such a link: a
- * symlink that leads to this app's launcher. T3 Code's command and anything else stay.
+ * symlink whose absolute target is this app's launcher, or that resolves to it. T3 Code's
+ * command and anything else stay.
  */
 const removeOlderR3Links = Effect.fn("R3CliCommand.removeOlderLinks")(function* (
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const path = environment.path;
   const launcher = DesktopCliShim.launcherPath(environment);
-  const realLauncher = yield* fs.realPath(launcher).pipe(Effect.orElseSucceed(() => launcher));
+  const realLauncher = yield* fs.realPath(launcher).pipe(Effect.orElseSucceed(() => null));
   for (const directory of linkDirectories(environment.homeDirectory, environment.platform)) {
-    const link = path.join(directory, "t3");
+    const link = environment.path.join(directory, "t3");
     const target = yield* fs.readLink(link).pipe(Effect.orElseSucceed(() => null));
     if (target === null) continue;
-    const leadsTo = path.resolve(directory, target);
-    const real = yield* fs.realPath(link).pipe(Effect.orElseSucceed(() => leadsTo));
-    if (leadsTo !== launcher && real !== realLauncher) continue;
+    const real = yield* fs.realPath(link).pipe(Effect.orElseSucceed(() => null));
+    const ours = target === launcher || (real !== null && real === realLauncher);
+    if (!ours) continue;
     yield* fs.remove(link).pipe(
       Effect.tap(() => Effect.logInfo("removed the t3 command an older R3 build added", { link })),
       Effect.catchCause((cause) =>
@@ -56,22 +56,33 @@ const removeOlderR3Links = Effect.fn("R3CliCommand.removeOlderLinks")(function* 
   }
 });
 
-/** The command service for an R3 build, which never adds a command to PATH. */
+/**
+ * The command service for an R3 build, which never adds a command to PATH. It removes a link an
+ * older R3 build added as it starts, since that needs no shell PATH.
+ */
 export const r3OffPathCliCommand = Effect.fn("R3CliCommand.make")(function* <E>(
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
   fail: (message: string) => E,
 ) {
   const fs = yield* FileSystem.FileSystem;
+  yield* removeOlderR3Links(environment).pipe(Effect.provideService(FileSystem.FileSystem, fs));
+  const launcher = DesktopCliShim.launcherPath(environment);
   const refuse = Effect.fail(
     fail("R3 Code does not add a command to your PATH, so `t3` stays T3 Code's."),
   );
+  // Recovery screens run the launcher by path when it exists.
+  const state = fs.exists(launcher).pipe(
+    Effect.orElseSucceed(() => false),
+    Effect.map((exists): DesktopCliCommandState => ({
+      ...offPath,
+      launcherPath: exists ? launcher : null,
+    })),
+  );
   return {
-    state: Effect.succeed(offPath),
+    state,
     install: refuse,
-    uninstall: Effect.succeed(offPath),
+    uninstall: state,
     addToPath: refuse,
-    installOnFirstLaunch: removeOlderR3Links(environment).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-    ),
+    installOnFirstLaunch: Effect.void,
   };
 });

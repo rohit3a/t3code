@@ -60,6 +60,8 @@ describe("R3 on macOS and Linux", () => {
   it("ignores an inherited T3CODE_HOME with an unexpanded ~", () => {
     assert.isTrue(isOfficialT3Home("~/.t3", "/home/alice/.t3"));
     assert.isTrue(isOfficialT3Home("~/.t3/", "/home/alice/.t3"));
+    assert.isTrue(isOfficialT3Home("~\\.t3", "/home/alice/.t3"));
+    assert.isTrue(isOfficialT3Home("~\\.t3", "C:\\Users\\Alice\\.t3"));
     assert.isFalse(isOfficialT3Home("~/.r3-code", "/home/alice/.t3"));
     assert.isFalse(isOfficialT3Home("~bob/.t3", "/home/alice/.t3"));
   });

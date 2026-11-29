@@ -50,7 +50,8 @@ export function isOfficialT3Home(dir: string, officialHome: string): boolean {
 function expandHome(dir: string, officialHome: string): string {
   if (dir !== "~" && !/^~[\\/]/.test(dir)) return dir;
   const home = officialHome.replace(/[\\/]+[^\\/]+[\\/]*$/, "");
-  return home + dir.slice(1);
+  // The server expands `~\` like `~/` on every platform.
+  return dir === "~" ? home : `${home}/${dir.slice(2)}`;
 }
 
 /**
