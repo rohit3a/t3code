@@ -26,7 +26,6 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
-import type { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { Archive, ArrowRightLeft, MoreHorizontal, Pencil, SlidersHorizontal } from "lucide-react";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
@@ -76,6 +75,9 @@ import {
   botMemoryAtom,
   botPlaybooksAtom,
   botsDefaultModelSelectionAtom,
+  botsSettingsLoadedAtom,
+  refreshBotManageLists,
+  type BotManageList,
   botsListAtom,
   botsListStatusAtom,
   useBotsSupported,
@@ -233,6 +235,7 @@ function BotWorkspace({
   const projects = useProjects();
   // Read before Manage opens: a playbook run or schedule picks its model as soon as it's clicked.
   const botsDefaultModelSelection = useAtomValue(botsDefaultModelSelectionAtom);
+  const botsSettingsLoaded = useAtomValue(botsSettingsLoadedAtom);
   const browserProfiles = useClientSettings((settings) =>
     resolveBrowserProfiles(settings.browserProfiles),
   );
@@ -264,17 +267,17 @@ function BotWorkspace({
   // A closed tab's lists skip live refreshes, so a copy cached seconds ago would still count as
   // fresh. Showing the tab again re-reads them.
   const refreshManageTab = (tab: BotWorkspaceTabId) => {
-    const atoms: ReadonlyArray<Atom.Atom<unknown>> =
+    const lists: ReadonlyArray<BotManageList> =
       tab === "threads"
-        ? [botHandoffsAtom(bot.id), botManagedThreadsAtom(bot.id)]
+        ? ["handoffs", "managedThreads"]
         : tab === "memory"
-          ? [botMemoryAtom(bot.id)]
+          ? ["memory"]
           : tab === "playbooks"
-            ? [botMemoryAtom(bot.id), botPlaybooksAtom(bot.id)]
+            ? ["memory", "playbooks"]
             : tab === "browser"
-              ? [botPlaybooksAtom(bot.id)]
+              ? ["playbooks"]
               : [];
-    for (const atom of atoms) registry.refresh(atom);
+    refreshBotManageLists(registry, bot.id, lists);
   };
   const changeManageOpen = (open: boolean) => {
     if (open && !manageOpen) refreshManageTab(manageTab);
@@ -402,6 +405,9 @@ function BotWorkspace({
   const botSchedules = botSchedulesForBot(scheduledTasks, bot.id);
   const modelSelectionForNewWork = () =>
     bot.preferredModelSelection ?? botsDefaultModelSelection ?? mainThreadShell?.modelSelection;
+  // Until settings arrive, a missing bots default could just be one that hasn't loaded yet.
+  const waitingForDefaultModel = () => !bot.preferredModelSelection && !botsSettingsLoaded;
+  const defaultModelLoading = () => gt("Bot settings are still loading. Try again in a moment.");
 
   const showActionError = (title: string, error: unknown) => {
     toastManager.add({ type: "error", title, description: errorMessage(error) });
@@ -533,6 +539,10 @@ function BotWorkspace({
       showActionError(gt("Could not run playbook"), gt("The bot's main thread is not ready."));
       return;
     }
+    if (waitingForDefaultModel()) {
+      showActionError(gt("Could not run playbook"), defaultModelLoading());
+      return;
+    }
     // The run shows up in the main thread, so the sheet steps aside for it.
     setManageOpen(false);
     void runBotPlaybookNow({
@@ -549,6 +559,7 @@ function BotWorkspace({
     });
   };
   const createSchedule = (input: BotScheduleCreateInput) => {
+    if (waitingForDefaultModel()) return Promise.reject(new Error(defaultModelLoading()));
     const modelSelection = modelSelectionForNewWork();
     if (modelSelection === undefined || modelSelection === null) {
       return Promise.reject(

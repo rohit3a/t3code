@@ -58,9 +58,6 @@ const fixture = vi.hoisted(() => {
 
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
-  RegistryContext: (await import("react")).createContext({
-    refresh: (atom: { readonly kind: string }) => fixture.refreshedKinds.push(atom.kind),
-  }),
   useAtomValue: (atom: unknown) => {
     if (typeof atom === "string") {
       fixture.lastRenderAtoms.add(atom);
@@ -163,6 +160,10 @@ vi.mock("~/state/bots", () => {
     botMemoryAtom: () => ({ kind: "memory" }),
     botPlaybooksAtom: () => ({ kind: "playbooks" }),
     botsDefaultModelSelectionAtom: "bots-default-model",
+    botsSettingsLoadedAtom: "bots-settings-loaded",
+    refreshBotManageLists: (_registry: unknown, _botId: unknown, lists: ReadonlyArray<string>) => {
+      fixture.refreshedKinds.push(...lists);
+    },
     botsListAtom: "bots-list",
     botsListStatusAtom: "bots-list-status",
     useBotsSupported: () => true,
@@ -270,7 +271,7 @@ it("re-reads a Manage tab's cached lists when the tab is shown again", async () 
 
   await userEvent.click(page.getByRole("button", { name: "Manage" }));
   await expect.element(page.getByRole("tab", { name: "Threads" })).toBeVisible();
-  expect(fixture.refreshedKinds).toEqual(["handoffs", "managed-threads"]);
+  expect(fixture.refreshedKinds).toEqual(["handoffs", "managedThreads"]);
 
   fixture.refreshedKinds.length = 0;
   await userEvent.click(page.getByRole("tab", { name: "Playbooks" }));
