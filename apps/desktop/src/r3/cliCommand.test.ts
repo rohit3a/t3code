@@ -174,7 +174,7 @@ it.layer(NodeServices.layer)("R3 CLI command on macOS and Linux", (it) => {
     }),
   );
 
-  it.effect("keeps a relative link that resolves somewhere other than R3's launcher", () =>
+  it.effect("keeps a relative link, even one that names R3's launcher", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -213,6 +213,18 @@ it.layer(NodeServices.layer)("R3 CLI command on macOS and Linux", (it) => {
       );
 
       assert.isTrue(yield* fs.exists(paths.file));
+    }),
+  );
+
+  it.effect("reports no launcher when a folder sits where it would be", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { command } = yield* posixCommand("linux", (_home, baseDir) =>
+        fs.makeDirectory(path.join(baseDir, "bin", "t3"), { recursive: true }),
+      );
+
+      assert.isNull((yield* command.state).launcherPath);
     }),
   );
 });

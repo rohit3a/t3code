@@ -30,23 +30,20 @@ const linkDirectories = (home: string, platform: NodeJS.Platform) =>
       : [`${home}/.local/bin`, `${home}/bin`];
 
 /**
- * Older R3 builds linked `t3` to R3's launcher on macOS and Linux. Removes only such a link: a
- * symlink whose absolute target is this app's launcher, or that resolves to it. T3 Code's
- * command and anything else stay.
+ * Older R3 builds linked `t3` to R3's launcher on macOS and Linux, always by its absolute path.
+ * Removes only a symlink whose target is exactly that path. It never follows a link, so another
+ * app's `t3`, a relative link, or one into a slow mount is left alone without being resolved.
  */
 const removeOlderR3Links = Effect.fn("R3CliCommand.removeOlderLinks")(function* (
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
 ) {
   const fs = yield* FileSystem.FileSystem;
   const launcher = DesktopCliShim.launcherPath(environment);
-  const realLauncher = yield* fs.realPath(launcher).pipe(Effect.orElseSucceed(() => null));
+  if (!environment.path.isAbsolute(launcher)) return;
   for (const directory of linkDirectories(environment.homeDirectory, environment.platform)) {
     const link = environment.path.join(directory, "t3");
     const target = yield* fs.readLink(link).pipe(Effect.orElseSucceed(() => null));
-    if (target === null) continue;
-    const real = yield* fs.realPath(link).pipe(Effect.orElseSucceed(() => null));
-    const ours = target === launcher || (real !== null && real === realLauncher);
-    if (!ours) continue;
+    if (target !== launcher) continue;
     yield* fs.remove(link).pipe(
       Effect.tap(() => Effect.logInfo("removed the t3 command an older R3 build added", { link })),
       Effect.catchCause((cause) =>
@@ -71,7 +68,8 @@ export const r3OffPathCliCommand = Effect.fn("R3CliCommand.make")(function* <E>(
     fail("R3 Code does not add a command to your PATH, so `t3` stays T3 Code's."),
   );
   // Recovery screens run the launcher by path when it exists.
-  const state = fs.exists(launcher).pipe(
+  const state = fs.stat(launcher).pipe(
+    Effect.map((info) => info.type === "File"),
     Effect.orElseSucceed(() => false),
     Effect.map((exists): DesktopCliCommandState => ({
       ...offPath,
