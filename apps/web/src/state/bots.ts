@@ -150,9 +150,19 @@ export const botsDefaultModelSelectionAtom = Atom.make((get) => {
 }).pipe(Atom.withLabel("web-bots-default-model-selection"));
 
 /** Whether bot settings have arrived, so a null default model means none is set. */
-export const botsSettingsLoadedAtom = Atom.make(
-  (get): boolean => get(botSettingsAtom)._tag !== "Initial",
-).pipe(Atom.withLabel("web-bots-settings-loaded"));
+export const botsSettingsLoadedAtom = Atom.make((get): boolean => {
+  const result = get(botSettingsAtom);
+  // A failed read that is being retried may still bring a default.
+  return result._tag === "Success" || (result._tag === "Failure" && !result.waiting);
+}).pipe(Atom.withLabel("web-bots-settings-loaded"));
+
+/** Asks the server for bot settings again, for when a read never answered. */
+export function refreshBotSettings(registry: AtomRegistry.AtomRegistry) {
+  const environmentId = registry.get(primaryEnvironmentIdAtom);
+  if (environmentId !== null) {
+    registry.refresh(botEnvironment.settings({ environmentId, input: {} }));
+  }
+}
 
 export type BotManageList = "memory" | "playbooks" | "handoffs" | "managedThreads";
 

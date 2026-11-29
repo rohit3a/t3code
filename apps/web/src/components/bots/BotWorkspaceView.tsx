@@ -77,6 +77,7 @@ import {
   botsDefaultModelSelectionAtom,
   botsSettingsLoadedAtom,
   refreshBotManageLists,
+  refreshBotSettings,
   type BotManageList,
   botsListAtom,
   botsListStatusAtom,
@@ -265,26 +266,27 @@ function BotWorkspace({
   const [manageTab, setManageTab] = useState<BotWorkspaceTabId>("threads");
   const registry = useContext(RegistryContext);
   // A closed tab's lists skip live refreshes, so a copy cached seconds ago would still count as
-  // fresh. Showing the tab again re-reads them.
-  const refreshManageTab = (tab: BotWorkspaceTabId) => {
-    const lists: ReadonlyArray<BotManageList> =
-      tab === "threads"
-        ? ["handoffs", "managedThreads"]
-        : tab === "memory"
-          ? ["memory"]
-          : tab === "playbooks"
-            ? ["memory", "playbooks"]
-            : tab === "browser"
-              ? ["playbooks"]
-              : [];
-    refreshBotManageLists(registry, bot.id, lists);
-  };
+  // fresh. Showing the tab again re-reads the lists the previous tab didn't already keep live.
+  const manageTabLists = (tab: BotWorkspaceTabId): ReadonlyArray<BotManageList> =>
+    tab === "threads"
+      ? ["handoffs", "managedThreads"]
+      : tab === "memory"
+        ? ["memory"]
+        : tab === "playbooks"
+          ? ["memory", "playbooks"]
+          : tab === "browser"
+            ? ["playbooks"]
+            : [];
   const changeManageOpen = (open: boolean) => {
-    if (open && !manageOpen) refreshManageTab(manageTab);
+    if (open && !manageOpen) refreshBotManageLists(registry, bot.id, manageTabLists(manageTab));
     setManageOpen(open);
   };
   const changeManageTab = (tab: BotWorkspaceTabId) => {
-    if (manageOpen && tab !== manageTab) refreshManageTab(tab);
+    if (manageOpen && tab !== manageTab) {
+      const live = manageTabLists(manageTab);
+      const lists = manageTabLists(tab).filter((list) => !live.includes(list));
+      refreshBotManageLists(registry, bot.id, lists);
+    }
     setManageTab(tab);
   };
   const [recording, setRecording] = useState<BotShowMeRecordingState>({ status: "idle" });
@@ -406,7 +408,12 @@ function BotWorkspace({
   const modelSelectionForNewWork = () =>
     bot.preferredModelSelection ?? botsDefaultModelSelection ?? mainThreadShell?.modelSelection;
   // Until settings arrive, a missing bots default could just be one that hasn't loaded yet.
-  const waitingForDefaultModel = () => !bot.preferredModelSelection && !botsSettingsLoaded;
+  const waitingForDefaultModel = () => {
+    if (bot.preferredModelSelection || botsSettingsLoaded) return false;
+    // Ask again, so trying again works even if the first read never answered.
+    refreshBotSettings(registry);
+    return true;
+  };
   const defaultModelLoading = () => gt("Bot settings are still loading. Try again in a moment.");
 
   const showActionError = (title: string, error: unknown) => {
