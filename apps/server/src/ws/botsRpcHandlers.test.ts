@@ -627,6 +627,12 @@ it.effect("does not rebuild bots.subscribe summaries on duplicate no-op inbox up
       Layer.provideMerge(handoffLayer),
       Layer.provideMerge(Layer.succeed(ProjectionStore.ProjectionStoreV2, projections)),
       Layer.provideMerge(Layer.succeed(Orchestrator.OrchestratorV2, orchestrator)),
+      Layer.provideMerge(
+        Layer.mock(EventSink.EventSinkV2)({
+          stream: () => Stream.never,
+          latestSequence: () => Effect.succeed(0),
+        }),
+      ),
     );
 
     const use = Effect.gen(function* () {

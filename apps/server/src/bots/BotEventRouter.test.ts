@@ -210,7 +210,10 @@ const withRouter = <A, E, R>(
                   ),
               });
             }),
-          ).pipe(Layer.provide(rawStoreLayer));
+          ).pipe(
+            // The override replaces the raw BotStore; tests also read its BotDatabase directly.
+            Layer.provideMerge(rawStoreLayer),
+          );
     const threads = new Map((input.threads ?? []).map((record) => [record.id, record]));
     const defaultFindThread = (id: ThreadId) => Effect.succeed(threads.get(id) ?? null);
     const defaultListActiveThreads = () =>
@@ -1192,21 +1195,16 @@ it.effect(
           yield* store.createBot(bot(botId, "manager"));
           yield* store.advanceRouterCursor("orchestration-events", 500);
 
-          const updatesFiber = yield* router
-            .streamInboxUpdates(botId)
-            .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
-          yield* Effect.yieldNow;
+          const signals = yield* router.subscribeInboxSignals;
 
           yield* router.start();
-          const updates = Array.from(yield* Fiber.join(updatesFiber));
+          // One inbox signal per request the router writes: the catch-up one, then the live one.
+          yield* PubSub.take(signals);
+          yield* PubSub.take(signals);
           yield* Deferred.await(cursorAt502);
 
           assert.deepStrictEqual(streamCalls, [{ afterSequence: 500 }]);
           assert.deepStrictEqual(replayedSequences, [501]);
-          assert.deepStrictEqual(
-            updates.map((item) => item.runtimeRequestId),
-            ["request:catchup", "request:live"],
-          );
           const storedItems = yield* store.listInboxItems({ botId });
           assert.deepStrictEqual(
             storedItems.map((item) => item.runtimeRequestId),
@@ -1270,10 +1268,7 @@ it.effect(
         const store = yield* BotStore.BotStore;
         yield* store.createBot(bot(botId, "manager"));
 
-        const firstUpdate = yield* Stream.runHead(router.streamInboxUpdates(botId)).pipe(
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+        const signals = yield* router.subscribeInboxSignals;
 
         const startFiber = yield* router.start().pipe(Effect.forkChild);
         yield* Deferred.await(reconcileEntered);
@@ -1287,15 +1282,15 @@ it.effect(
         yield* Deferred.succeed(releaseReconcile, undefined);
         yield* Fiber.join(startFiber);
 
-        const published = Option.getOrThrow(yield* Fiber.join(firstUpdate));
+        yield* PubSub.take(signals);
         yield* Deferred.await(cursorAt501);
 
         assert.deepStrictEqual(streamCalls, [{ afterSequence: 500 }]);
         assert.deepStrictEqual(replayedSequences, [501]);
-        assert.equal(published.kind, "mention");
-        assert.equal(JSON.parse(published.payloadJson ?? "null")?.messageId, "msg:live-mention");
         const items = yield* store.listInboxItems({ botId });
         assert.equal(items.length, 1);
+        assert.equal(items[0]?.kind, "mention");
+        assert.equal(JSON.parse(items[0]?.payloadJson ?? "null")?.messageId, "msg:live-mention");
         assert.equal(yield* store.getRouterCursor("orchestration-events"), 501);
       }),
     );
