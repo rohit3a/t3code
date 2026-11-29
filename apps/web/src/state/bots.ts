@@ -36,7 +36,7 @@ import {
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import { useAtomValue } from "@effect/atom-react";
 
@@ -148,6 +148,33 @@ export const botsDefaultModelSelectionAtom = Atom.make((get) => {
   const result = get(botSettingsAtom);
   return result._tag === "Success" ? result.value.settings.defaultModelSelection : null;
 }).pipe(Atom.withLabel("web-bots-default-model-selection"));
+
+/** Whether bot settings have arrived, so a null default model means none is set. */
+export const botsSettingsLoadedAtom = Atom.make(
+  (get): boolean => get(botSettingsAtom)._tag !== "Initial",
+).pipe(Atom.withLabel("web-bots-settings-loaded"));
+
+export type BotManageList = "memory" | "playbooks" | "handoffs" | "managedThreads";
+
+/**
+ * Re-reads a bot's Manage lists from the server. Refreshing the atoms above only re-runs their
+ * read, which hands back the server query's cached copy while it still counts as fresh.
+ */
+export function refreshBotManageLists(
+  registry: AtomRegistry.AtomRegistry,
+  botId: BotId,
+  lists: ReadonlyArray<BotManageList>,
+) {
+  const environmentId = registry.get(primaryEnvironmentIdAtom);
+  if (environmentId === null) return;
+  const queries: Record<BotManageList, Atom.Atom<unknown>> = {
+    memory: botEnvironment.memory({ environmentId, input: { botId } }),
+    playbooks: botEnvironment.playbooks({ environmentId, input: { botId } }),
+    handoffs: botEnvironment.handoffs({ environmentId, input: { botId } }),
+    managedThreads: botEnvironment.managedThreads({ environmentId, input: { botId } }),
+  };
+  for (const list of lists) registry.refresh(queries[list]);
+}
 
 export function useBotsSupported(): boolean {
   return useAtomValue(botsSupportedAtom);

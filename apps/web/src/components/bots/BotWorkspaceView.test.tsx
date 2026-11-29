@@ -202,6 +202,8 @@ vi.mock("~/state/bots", () => {
     botMemoryAtom: () => ({ kind: "memory" }),
     botPlaybooksAtom: () => ({ kind: "playbooks" }),
     botsDefaultModelSelectionAtom: "bots-default-model",
+    botsSettingsLoadedAtom: "bots-settings-loaded",
+    refreshBotManageLists: () => undefined,
     botsListAtom: "bots-list",
     botsListStatusAtom: "bots-list-status",
     useBotsSupported: () => true,
