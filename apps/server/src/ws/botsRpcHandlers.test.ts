@@ -34,6 +34,7 @@ import * as BotMemoryService from "../bots/BotMemoryService.ts";
 import * as BotService from "../bots/BotService.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -115,6 +116,12 @@ it.effect(
         Layer.provideMerge(handoffLayer),
         Layer.provideMerge(Layer.succeed(ProjectionStore.ProjectionStoreV2, projections)),
         Layer.provideMerge(Layer.succeed(Orchestrator.OrchestratorV2, orchestrator)),
+        Layer.provideMerge(
+          Layer.mock(EventSink.EventSinkV2)({
+            stream: () => Stream.never,
+            latestSequence: () => Effect.succeed(0),
+          }),
+        ),
       );
 
       const use = Effect.gen(function* () {

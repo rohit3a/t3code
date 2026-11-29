@@ -27,13 +27,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -43,6 +43,8 @@ import { referencedBots } from "./BotMentionContext.ts";
 import * as BotStore from "./BotStore.ts";
 
 const BOT_ROUTER_CURSOR_KEY = "orchestration-events";
+// Matches EventSink.catchUp's page size so crash recovery replays at most one page of ignored events.
+const CURSOR_FLUSH_EVENT_THRESHOLD = 256;
 
 const APPROVAL_KINDS = new Set<OrchestrationV2RuntimeRequest["kind"]>([
   "command",
@@ -225,6 +227,7 @@ const handoffMatchesRun = (
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
+  const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const store = yield* BotStore.BotStore;
   const handoffs = yield* BotHandoffService.BotHandoffService;
@@ -346,7 +349,7 @@ const make = Effect.gen(function* () {
     request: OrchestrationV2RuntimeRequest,
   ) {
     const botId = managedByBotIdOf(thread);
-    if (botId === null) return;
+    if (botId === null) return false;
     const item = yield* store
       .findPendingRuntimeRequestInboxItem({
         botId,
@@ -354,8 +357,12 @@ const make = Effect.gen(function* () {
         runtimeRequestId: request.id,
       })
       .pipe(Effect.mapError(routerError("inbox.findPendingRuntimeRequest")));
-    if (item === null) return;
-    yield* updateInboxStatus(item.id, request.status === "resolved" ? "resolved" : "expired");
+    if (item === null) return false;
+    const updated = yield* updateInboxStatus(
+      item.id,
+      request.status === "resolved" ? "resolved" : "expired",
+    );
+    return updated !== null;
   });
 
   const projectTitleFor = Effect.fnUntraced(function* (thread: OrchestrationV2AppThread) {
@@ -431,31 +438,52 @@ const make = Effect.gen(function* () {
     return finishedHandoffs;
   });
 
-  const scheduleMemoryUpkeep = Effect.fnUntraced(function* (
+  const resolveMemoryUpkeepBots = Effect.fnUntraced(function* (
     thread: OrchestrationV2AppThread,
     run: OrchestrationV2Run,
-    memorySummary: string,
     finishedHandoffs: ReadonlyArray<BotHandoff>,
     recordThreadOwner: boolean,
   ) {
-    if (Option.isNone(memoryUpkeep) || !isTerminalRunStatus(run.status)) return;
-    const bots = new Map<BotId, BotRecord>();
-    if (recordThreadOwner) {
-      for (const bot of yield* memoryUpkeepBotsForThread(thread)) bots.set(bot.id, bot);
+    if (Option.isNone(memoryUpkeep) || !isTerminalRunStatus(run.status)) {
+      return [] as ReadonlyArray<BotRecord>;
     }
-    for (const handoff of finishedHandoffs) {
-      for (const botId of [handoff.fromBotId, handoff.toBotId]) {
-        if (bots.has(botId)) continue;
-        const bot = yield* store
-          .getBot(botId)
-          .pipe(Effect.mapError(routerError("memoryUpkeep.handoffBotGet")));
-        if (bot !== null && bot.archivedAt === null) bots.set(bot.id, bot);
+    return yield* Effect.gen(function* () {
+      const bots = new Map<BotId, BotRecord>();
+      if (recordThreadOwner) {
+        for (const bot of yield* memoryUpkeepBotsForThread(thread)) bots.set(bot.id, bot);
       }
-    }
-    if (bots.size === 0) return;
+      for (const handoff of finishedHandoffs) {
+        for (const botId of [handoff.fromBotId, handoff.toBotId]) {
+          if (bots.has(botId)) continue;
+          const bot = yield* store
+            .getBot(botId)
+            .pipe(Effect.mapError(routerError("memoryUpkeep.handoffBotGet")));
+          if (bot !== null && bot.archivedAt === null) bots.set(bot.id, bot);
+        }
+      }
+      return Array.from(bots.values()) as ReadonlyArray<BotRecord>;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("resolving bots for memory upkeep failed", {
+          threadId: thread.id,
+          runId: run.id,
+          cause,
+        }).pipe(Effect.as([] as ReadonlyArray<BotRecord>)),
+      ),
+    );
+  });
+
+  const runMemoryUpkeep = Effect.fnUntraced(function* (
+    thread: OrchestrationV2AppThread,
+    run: OrchestrationV2Run,
+    memorySummary: string,
+    bots: ReadonlyArray<BotRecord>,
+  ) {
+    if (Option.isNone(memoryUpkeep) || !isTerminalRunStatus(run.status) || bots.length === 0)
+      return;
     const projectTitle = yield* projectTitleFor(thread);
     const linkedPrUrls = visiblePullRequests(thread).map((link) => link.url);
-    for (const bot of bots.values()) {
+    for (const bot of bots) {
       yield* memoryUpkeep.value
         .recordRunOutcome({
           bot,
@@ -506,7 +534,8 @@ const make = Effect.gen(function* () {
     updatedAt: string,
     includeThreadOwnerInMemory: boolean,
   ) {
-    if (!TERMINAL_RUN_STATUSES.has(run.status)) return;
+    if (!TERMINAL_RUN_STATUSES.has(run.status)) return false;
+    let acted = false;
     const summary = runSummary(thread, run, messages);
     const botId = managedByBotIdOf(thread);
     if (
@@ -536,24 +565,35 @@ const make = Effect.gen(function* () {
         updatedAt,
         resolvedAt: null,
       });
+      acted = true;
     }
     const finishedHandoffs = yield* finishTargetHandoffs(thread, run, summary);
-    yield* scheduleMemoryUpkeep(
+    if (finishedHandoffs.length > 0) acted = true;
+    const memoryBots = yield* resolveMemoryUpkeepBots(
       thread,
       run,
-      runMemorySummary(run, messages, summary),
       finishedHandoffs,
       includeThreadOwnerInMemory,
-    ).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("scheduling bot memory upkeep failed", {
-          threadId: thread.id,
-          runId: run.id,
-          cause,
-        }),
-      ),
-      Effect.forkIn(serviceScope),
     );
+    if (memoryBots.length > 0) {
+      acted = true;
+      yield* runMemoryUpkeep(
+        thread,
+        run,
+        runMemorySummary(run, messages, summary),
+        memoryBots,
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("running bot memory upkeep failed", {
+            threadId: thread.id,
+            runId: run.id,
+            cause,
+          }),
+        ),
+        Effect.forkIn(serviceScope),
+      );
+    }
+    return acted;
   });
 
   const upsertPullRequest = Effect.fnUntraced(function* (
@@ -562,7 +602,7 @@ const make = Effect.gen(function* () {
     updatedAt: string,
   ) {
     const botId = managedByBotIdOf(thread);
-    if (botId === null || link.source === "stack-dismissed") return;
+    if (botId === null || link.source === "stack-dismissed") return false;
     const state = link.snapshot?.state ?? "linked";
     const title = titleText(link.snapshot?.title ?? null, `PR #${link.number} ${state}`);
     const summary = summaryText(
@@ -605,6 +645,7 @@ const make = Effect.gen(function* () {
       updatedAt,
       resolvedAt: null,
     });
+    return true;
   });
 
   const notifyMentionedBots = Effect.fn("BotEventRouter.notifyMentionedBots")(function* (
@@ -618,12 +659,12 @@ const make = Effect.gen(function* () {
       message.scheduledTaskId !== undefined ||
       !message.text.includes(BOT_MENTION_KIND)
     )
-      return;
+      return false;
     const bots = yield* store.listBots().pipe(Effect.mapError(routerError("mention.listBots")));
     const mentioned = referencedBots(message.text, bots);
-    if (mentioned.size === 0) return;
+    if (mentioned.size === 0) return false;
     const source = yield* findThread(event.threadId);
-    if (source === null || source.deletedAt !== null) return;
+    if (source === null || source.deletedAt !== null) return false;
     const environmentId = yield* environment?.getEnvironmentId ?? Effect.undefined;
     const sourceThreadLink =
       environmentId === undefined
@@ -653,6 +694,7 @@ const make = Effect.gen(function* () {
         resolvedAt: null,
       });
     }
+    return true;
   });
 
   const routeEvent = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
@@ -661,60 +703,62 @@ const make = Effect.gen(function* () {
         return yield* notifyMentionedBots(event);
       case "runtime-request.updated": {
         const thread = yield* findThread(event.threadId);
-        if (thread === null) return;
+        if (thread === null || managedByBotIdOf(thread) === null) return false;
         const request = event.payload;
         if (request.status === "pending") {
           const records = yield* readRuntimeRecords(event.threadId);
-          yield* upsertRuntimeRequest(
+          const written = yield* upsertRuntimeRequest(
             thread,
             request,
             records.turnItems,
             DateTime.formatIso(event.occurredAt),
             event.runId,
           );
-          return;
+          return written !== null;
         }
-        yield* settleRuntimeRequest(thread, request);
-        return;
+        return yield* settleRuntimeRequest(thread, request);
       }
       case "run.updated": {
-        if (!TERMINAL_RUN_STATUSES.has(event.payload.status)) return;
+        if (!TERMINAL_RUN_STATUSES.has(event.payload.status)) return false;
         const thread = yield* findThread(event.threadId);
-        if (thread === null) return;
+        if (thread === null) return false;
         const records = yield* readRuntimeRecords(event.threadId);
-        yield* upsertTerminalRun(
+        return yield* upsertTerminalRun(
           thread,
           event.payload,
           records.messages,
           DateTime.formatIso(event.occurredAt),
           true,
         );
-        return;
       }
       case "thread.pull-request-link-updated": {
         const thread = yield* findThread(event.threadId);
-        if (thread === null) return;
-        yield* upsertPullRequest(thread, event.payload, DateTime.formatIso(event.occurredAt));
-        return;
+        if (thread === null || managedByBotIdOf(thread) === null) return false;
+        return yield* upsertPullRequest(
+          thread,
+          event.payload,
+          DateTime.formatIso(event.occurredAt),
+        );
       }
       case "thread.pull-request-synced": {
+        if (managedByBotIdOf(event.payload) === null) return false;
+        const links = visiblePullRequests(event.payload);
+        if (links.length === 0) return false;
         const updatedAt = DateTime.formatIso(event.occurredAt);
-        yield* Effect.forEach(
-          visiblePullRequests(event.payload),
-          (link) => upsertPullRequest(event.payload, link, updatedAt),
-          { discard: true },
-        );
-        return;
+        yield* Effect.forEach(links, (link) => upsertPullRequest(event.payload, link, updatedAt), {
+          discard: true,
+        });
+        return true;
       }
       default:
-        return;
+        return false;
     }
   });
 
   // One bad row or deleted projection must not kill the process-wide router.
-  const handle: BotEventRouter["Service"]["handle"] = Effect.fnUntraced(
-    function* (event) {
-      yield* routeEvent(event);
+  const handleEvent = Effect.fnUntraced(
+    function* (event: OrchestrationV2DomainEvent) {
+      return yield* routeEvent(event);
     },
     (effect, event) =>
       effect.pipe(
@@ -723,10 +767,13 @@ const make = Effect.gen(function* () {
             threadId: event.threadId,
             eventType: event.type,
             cause,
-          }),
+          }).pipe(Effect.as(false)),
         ),
       ),
   );
+
+  const handle: BotEventRouter["Service"]["handle"] = (event) =>
+    handleEvent(event).pipe(Effect.asVoid);
 
   const reconcileThread = Effect.fnUntraced(function* (
     thread: OrchestrationV2AppThread,
@@ -934,37 +981,88 @@ const make = Effect.gen(function* () {
 
   return BotEventRouter.of({
     start: Effect.fn("BotEventRouter.start")(function* () {
-      yield* reconcileNow().pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("initial bot inbox reconciliation failed", { cause }),
-        ),
-      );
-      const cursor = yield* Ref.make(
-        yield* store.getRouterCursor(BOT_ROUTER_CURSOR_KEY).pipe(Effect.orElseSucceed(() => 0)),
-      );
-      yield* forkParked(
-        Stream.runForEach(engine.streamStoredEvents, (stored) =>
-          Effect.gen(function* () {
-            const processed = yield* Ref.get(cursor);
-            if (stored.sequence <= processed) return;
-            yield* handle(stored.event);
-            const advanced = yield* store
-              .advanceRouterCursor(BOT_ROUTER_CURSOR_KEY, stored.sequence)
-              .pipe(Effect.orElseSucceed(() => stored.sequence));
-            yield* Ref.set(cursor, Math.max(processed, advanced, stored.sequence));
-          }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("advancing the bot router event cursor failed", {
-                sequence: stored.sequence,
-                cause,
-              }),
-            ),
-          ),
-        ).pipe(
+      const runInitialReconcile = () =>
+        reconcileNow().pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("bot event router event stream failed", { cause }),
+            Effect.logWarning("initial bot inbox reconciliation failed", { cause }),
           ),
-        ),
+        );
+      yield* forkParked(
+        Effect.gen(function* () {
+          let persistedCursor = 0;
+
+          const persistCursor = Effect.fnUntraced(function* (sequence: number) {
+            if (sequence <= persistedCursor) return;
+            const advanced = yield* store.advanceRouterCursor(BOT_ROUTER_CURSOR_KEY, sequence).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("advancing the bot router event cursor failed", {
+                  sequence,
+                  cause,
+                }).pipe(Effect.as(null)),
+              ),
+            );
+            if (advanced !== null) {
+              persistedCursor = Math.max(persistedCursor, advanced, sequence);
+            }
+          });
+
+          const savedCursor = yield* store
+            .getRouterCursor(BOT_ROUTER_CURSOR_KEY)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("reading the bot router event cursor failed", { cause }).pipe(
+                  Effect.as(null),
+                ),
+              ),
+            );
+          persistedCursor = savedCursor ?? 0;
+
+          let startAfter = savedCursor ?? 0;
+          // Only seed from the log head when the cursor read succeeded with 0 (fresh install).
+          // Any storage read error falls back to sequence 0 so unprocessed events are never skipped.
+          if (savedCursor === 0) {
+            startAfter = yield* eventSink.latestSequence().pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("reading latest orchestration sequence for bot router failed", {
+                  cause,
+                }).pipe(Effect.as(0)),
+              ),
+            );
+            // Anchor before reconcile so a crash during initial reconcile never re-seeds past
+            // events committed while reconcile was running.
+            if (startAfter > 0) {
+              yield* persistCursor(startAfter);
+            }
+          }
+
+          yield* runInitialReconcile();
+
+          let seenCursor = startAfter;
+          let unflushedCount = 0;
+
+          yield* Stream.runForEach(eventSink.stream({ afterSequence: startAfter }), (stored) =>
+            Effect.gen(function* () {
+              if (stored.sequence <= seenCursor) return;
+              const acted = yield* handleEvent(stored.event);
+              seenCursor = Math.max(seenCursor, stored.sequence);
+              if (acted) {
+                unflushedCount = 0;
+                yield* persistCursor(seenCursor);
+                return;
+              }
+              unflushedCount += 1;
+              if (unflushedCount >= CURSOR_FLUSH_EVENT_THRESHOLD) {
+                unflushedCount = 0;
+                yield* persistCursor(seenCursor);
+              }
+            }),
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("bot event router event stream failed", { cause }),
+            ),
+            Effect.ensuring(Effect.suspend(() => persistCursor(seenCursor))),
+          );
+        }),
       );
     }),
     handle,

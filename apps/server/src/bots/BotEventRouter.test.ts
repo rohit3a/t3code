@@ -10,6 +10,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2StoredEvent,
   type OrchestrationV2TurnItem,
   EnvironmentId,
   EventId,
@@ -26,13 +27,17 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -150,6 +155,19 @@ const withRouter = <A, E, R>(
     readonly dispatched?: Array<OrchestrationV2ServerCommand>;
     readonly memoryUpkeep?: BotMemoryUpkeepService.BotMemoryUpkeepService["Service"];
     readonly projectTitle?: string;
+    readonly eventSink?: Partial<EventSink.EventSinkV2["Service"]>;
+    readonly getRouterCursor?: (
+      key: string,
+      fallback: () => Effect.Effect<number, BotStore.BotStoreError>,
+    ) => Effect.Effect<number, BotStore.BotStoreError>;
+    readonly onAdvanceRouterCursor?: (key: string, lastSequence: number) => void;
+    readonly findThread?: (
+      id: ThreadId,
+      fallback: () => Effect.Effect<OrchestrationV2AppThread | null>,
+    ) => Effect.Effect<OrchestrationV2AppThread | null>;
+    readonly listActiveThreads?: (
+      fallback: () => Effect.Effect<ReadonlyArray<never>>,
+    ) => Effect.Effect<ReadonlyArray<never>>;
   },
   use: Effect.Effect<
     A,
@@ -166,28 +184,60 @@ const withRouter = <A, E, R>(
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bot-router-" });
     const platform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
-    const storeLayer = BotStore.layerTest(path.join(directory, "bots.sqlite")).pipe(
+    const rawStoreLayer = BotStore.layerTest(path.join(directory, "bots.sqlite")).pipe(
       Layer.provide(platform),
     );
+    const storeLayer =
+      input.onAdvanceRouterCursor === undefined && input.getRouterCursor === undefined
+        ? rawStoreLayer
+        : Layer.effect(
+            BotStore.BotStore,
+            Effect.gen(function* () {
+              const store = yield* BotStore.BotStore;
+              return BotStore.BotStore.of({
+                ...store,
+                getRouterCursor: (key) =>
+                  input.getRouterCursor === undefined
+                    ? store.getRouterCursor(key)
+                    : input.getRouterCursor(key, () => store.getRouterCursor(key)),
+                advanceRouterCursor: (key, lastSequence) =>
+                  store.advanceRouterCursor(key, lastSequence).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        input.onAdvanceRouterCursor?.(key, lastSequence);
+                      }),
+                    ),
+                  ),
+              });
+            }),
+          ).pipe(Layer.provide(rawStoreLayer));
     const threads = new Map((input.threads ?? []).map((record) => [record.id, record]));
+    const defaultFindThread = (id: ThreadId) => Effect.succeed(threads.get(id) ?? null);
+    const defaultListActiveThreads = () =>
+      Effect.succeed(
+        Array.from(threads.values()).map(
+          (record) =>
+            ({
+              id: record.id,
+              projectId: record.projectId,
+              title: record.title,
+              updatedAt: record.updatedAt,
+            }) as never,
+        ),
+      );
     const projectionLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
-      findThread: (id) => Effect.succeed(threads.get(id) ?? null),
+      findThread: (id) =>
+        input.findThread === undefined
+          ? defaultFindThread(id)
+          : input.findThread(id, () => defaultFindThread(id)),
       getThread: (id) =>
         threads.get(id) === undefined
           ? Effect.die("missing test thread")
           : Effect.succeed(threads.get(id)!),
       listActiveThreads: () =>
-        Effect.succeed(
-          Array.from(threads.values()).map(
-            (record) =>
-              ({
-                id: record.id,
-                projectId: record.projectId,
-                title: record.title,
-                updatedAt: record.updatedAt,
-              }) as never,
-          ),
-        ),
+        input.listActiveThreads === undefined
+          ? defaultListActiveThreads()
+          : input.listActiveThreads(defaultListActiveThreads),
       getThreadRecords: (id) =>
         Effect.succeed({
           thread: threads.get(id),
@@ -196,6 +246,12 @@ const withRouter = <A, E, R>(
           runs: input.runs ?? [],
           messages: input.messages ?? [],
         } as never),
+    });
+    const eventSinkStream: EventSink.EventSinkV2["Service"]["stream"] =
+      input.eventSink?.stream ?? (() => Stream.never);
+    const eventSinkLayer = Layer.mock(EventSink.EventSinkV2)({
+      stream: eventSinkStream,
+      latestSequence: input.eventSink?.latestSequence ?? (() => Effect.succeed(0)),
     });
     const orchestratorLayer = Layer.mock(Orchestrator.OrchestratorV2)({
       streamStoredEvents: Stream.never,
@@ -224,6 +280,7 @@ const withRouter = <A, E, R>(
       Layer.provideMerge(handoffLayer),
       Layer.provideMerge(projectionLayer),
       Layer.provideMerge(orchestratorLayer),
+      Layer.provideMerge(eventSinkLayer),
       Layer.provideMerge(memoryUpkeepLayer),
       Layer.provideMerge(projectLayer),
       Layer.provide(
@@ -972,4 +1029,538 @@ it.effect(
         assert.deepStrictEqual(yield* PubSub.takeUpTo(subscription, 10), []);
       }),
     ),
+);
+
+const storedEvent = (
+  sequence: number,
+  domainEvent: OrchestrationV2DomainEvent,
+): OrchestrationV2StoredEvent => ({ sequence, event: domainEvent }) as OrchestrationV2StoredEvent;
+
+const ignoredTurnItemEvent = (sequence: number): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:turn-item:${sequence}`),
+    threadId,
+    type: "turn-item.updated",
+    occurredAt,
+    payload: {
+      id: `turn-item:${sequence}`,
+      threadId,
+      runId: "run:one",
+      nodeId: "node:one",
+      type: "command_execution",
+      status: "running",
+      createdAt: occurredAt,
+      updatedAt: occurredAt,
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+const streamingAssistantMessageEvent = (sequence: number): OrchestrationV2DomainEvent =>
+  ({
+    id: EventId.make(`event:assistant-msg:${sequence}`),
+    threadId,
+    type: "message.updated",
+    occurredAt,
+    payload: {
+      id: MessageId.make(`message:assistant:${sequence}`),
+      threadId,
+      runId: "run:one",
+      nodeId: null,
+      role: "assistant",
+      createdBy: "agent",
+      creationSource: "provider",
+      text: `delta ${sequence}`,
+      attachments: [],
+      streaming: true,
+      createdAt: occurredAt,
+      updatedAt: occurredAt,
+    },
+  }) as unknown as OrchestrationV2DomainEvent;
+
+const mentionMessageEvent = (
+  messageId: string,
+  targetBotId: BotId,
+  targetThreadId: ThreadId,
+): OrchestrationV2DomainEvent => {
+  const ref = formatComposerContextReference({
+    kind: BOT_MENTION_KIND,
+    contextId: toKindScopedComposerContextId(BOT_MENTION_KIND, targetBotId),
+    label: "Manager",
+  });
+  return {
+    id: EventId.make(`event:${messageId}`),
+    threadId: targetThreadId,
+    type: "message.updated",
+    occurredAt,
+    payload: {
+      id: MessageId.make(messageId),
+      threadId: targetThreadId,
+      runId: null,
+      nodeId: null,
+      role: "user",
+      createdBy: "user",
+      creationSource: "web",
+      text: `${ref}, please take a look.`,
+      attachments: [],
+      streaming: false,
+      createdAt: occurredAt,
+      updatedAt: occurredAt,
+    },
+  } satisfies OrchestrationV2DomainEvent;
+};
+
+it.effect(
+  "resumes from saved cursor afterSequence and processes catch-up and live events once",
+  () => {
+    const streamCalls: Array<{ readonly afterSequence?: number | undefined } | undefined> = [];
+    const replayedSequences: Array<number> = [];
+    const historicalRequest = {
+      ...runtimeRequest("pending"),
+      id: "request:historical",
+    } as unknown as OrchestrationV2RuntimeRequest;
+    const catchupRequest = {
+      ...runtimeRequest("pending"),
+      id: "request:catchup",
+    } as unknown as OrchestrationV2RuntimeRequest;
+    const liveRequest = {
+      ...runtimeRequest("pending"),
+      id: "request:live",
+    } as unknown as OrchestrationV2RuntimeRequest;
+    const stored: Array<OrchestrationV2StoredEvent> = [
+      storedEvent(499, event("runtime-request.updated", historicalRequest)),
+      storedEvent(501, event("runtime-request.updated", catchupRequest)),
+    ];
+    const cursorAt502 = Deferred.makeUnsafe<void>();
+
+    return Effect.gen(function* () {
+      const livePubSub = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+      const eventSink: Partial<EventSink.EventSinkV2["Service"]> = {
+        latestSequence: () => Effect.succeed(stored.at(-1)?.sequence ?? 0),
+        stream: (input) => {
+          streamCalls.push(input);
+          const afterSequence = input?.afterSequence ?? 0;
+          return Stream.unwrap(
+            Effect.gen(function* () {
+              const subscription = yield* PubSub.subscribe(livePubSub);
+              const highWater = stored.at(-1)?.sequence ?? 0;
+              const replayEntries = stored.filter(
+                (entry) => entry.sequence > afterSequence && entry.sequence <= highWater,
+              );
+              const catchup501 = replayEntries.find((entry) => entry.sequence === 501);
+              let publishedLive = false;
+              const replay = Stream.fromIterable(
+                // Duplicate 501 directly on the stream to verify BotEventRouter's sequence guard.
+                catchup501 === undefined ? replayEntries : [...replayEntries, catchup501],
+              ).pipe(
+                Stream.tap((entry) =>
+                  Effect.gen(function* () {
+                    if (entry.sequence === 501 && !publishedLive) {
+                      publishedLive = true;
+                      replayedSequences.push(entry.sequence);
+                      // Emit a live event while catch-up is still draining.
+                      yield* PubSub.publish(
+                        livePubSub,
+                        storedEvent(502, event("runtime-request.updated", liveRequest)),
+                      );
+                    } else if (entry.sequence !== 501) {
+                      replayedSequences.push(entry.sequence);
+                    }
+                  }),
+                ),
+              );
+              const live = Stream.fromSubscription(subscription).pipe(
+                Stream.filter((entry) => entry.sequence > Math.max(highWater, afterSequence)),
+              );
+              return Stream.concat(replay, live);
+            }),
+          );
+        },
+      };
+
+      yield* withRouter(
+        {
+          threads: [thread()],
+          eventSink,
+          onAdvanceRouterCursor: (_key, seq) => {
+            if (seq >= 502) {
+              Deferred.doneUnsafe(cursorAt502, Exit.void);
+            }
+          },
+        },
+        Effect.gen(function* () {
+          const router = yield* BotEventRouter.BotEventRouter;
+          const store = yield* BotStore.BotStore;
+          yield* store.createBot(bot(botId, "manager"));
+          yield* store.advanceRouterCursor("orchestration-events", 500);
+
+          const updatesFiber = yield* router
+            .streamInboxUpdates(botId)
+            .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+          yield* Effect.yieldNow;
+
+          yield* router.start();
+          const updates = Array.from(yield* Fiber.join(updatesFiber));
+          yield* Deferred.await(cursorAt502);
+
+          assert.deepStrictEqual(streamCalls, [{ afterSequence: 500 }]);
+          assert.deepStrictEqual(replayedSequences, [501]);
+          assert.deepStrictEqual(
+            updates.map((item) => item.runtimeRequestId),
+            ["request:catchup", "request:live"],
+          );
+          const storedItems = yield* store.listInboxItems({ botId });
+          assert.deepStrictEqual(
+            storedItems.map((item) => item.runtimeRequestId),
+            ["request:catchup", "request:live"],
+          );
+          assert.equal(yield* store.getRouterCursor("orchestration-events"), 502);
+        }),
+      );
+    });
+  },
+);
+
+it.effect(
+  "seeds a fresh cursor from latestSequence without replaying history or dropping events during reconcile",
+  () => {
+    const streamCalls: Array<{ readonly afterSequence?: number | undefined } | undefined> = [];
+    const replayedSequences: Array<number> = [];
+    const plainThread = thread(threadId, null);
+    const stored: Array<OrchestrationV2StoredEvent> = [
+      storedEvent(42, mentionMessageEvent("msg:historical-mention", botId, threadId)),
+      storedEvent(500, ignoredTurnItemEvent(500)),
+    ];
+    const reconcileEntered = Deferred.makeUnsafe<void>();
+    const releaseReconcile = Deferred.makeUnsafe<void>();
+    const cursorAt501 = Deferred.makeUnsafe<void>();
+
+    const eventSink: Partial<EventSink.EventSinkV2["Service"]> = {
+      latestSequence: () => Effect.succeed(stored.at(-1)?.sequence ?? 0),
+      stream: (input) => {
+        streamCalls.push(input);
+        const afterSequence = input?.afterSequence ?? 0;
+        const catchup = stored.filter((entry) => entry.sequence > afterSequence);
+        return Stream.fromIterable(catchup).pipe(
+          Stream.tap((entry) =>
+            Effect.sync(() => {
+              replayedSequences.push(entry.sequence);
+            }),
+          ),
+          Stream.concat(Stream.never),
+        );
+      },
+    };
+
+    return withRouter(
+      {
+        threads: [plainThread],
+        eventSink,
+        listActiveThreads: (fallback) =>
+          Deferred.succeed(reconcileEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseReconcile)),
+            Effect.andThen(fallback()),
+          ),
+        onAdvanceRouterCursor: (_key, seq) => {
+          if (seq >= 501) {
+            Deferred.doneUnsafe(cursorAt501, Exit.void);
+          }
+        },
+      },
+      Effect.gen(function* () {
+        const router = yield* BotEventRouter.BotEventRouter;
+        const store = yield* BotStore.BotStore;
+        yield* store.createBot(bot(botId, "manager"));
+
+        const firstUpdate = yield* Stream.runHead(router.streamInboxUpdates(botId)).pipe(
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        const startFiber = yield* router.start().pipe(Effect.forkChild);
+        yield* Deferred.await(reconcileEntered);
+
+        // Pre-reconcile high-water mark is anchored before reconcile finishes so a crash cannot
+        // re-seed past events committed during initial reconciliation.
+        assert.equal(yield* store.getRouterCursor("orchestration-events"), 500);
+
+        // Append a new mention event while reconcileNow() is in progress.
+        stored.push(storedEvent(501, mentionMessageEvent("msg:live-mention", botId, threadId)));
+        yield* Deferred.succeed(releaseReconcile, undefined);
+        yield* Fiber.join(startFiber);
+
+        const published = Option.getOrThrow(yield* Fiber.join(firstUpdate));
+        yield* Deferred.await(cursorAt501);
+
+        assert.deepStrictEqual(streamCalls, [{ afterSequence: 500 }]);
+        assert.deepStrictEqual(replayedSequences, [501]);
+        assert.equal(published.kind, "mention");
+        assert.equal(JSON.parse(published.payloadJson ?? "null")?.messageId, "msg:live-mention");
+        const items = yield* store.listInboxItems({ botId });
+        assert.equal(items.length, 1);
+        assert.equal(yield* store.getRouterCursor("orchestration-events"), 501);
+      }),
+    );
+  },
+);
+
+it.effect(
+  "coalesces cursor writes for ignored streaming events and flushes on handled events, batch threshold, and shutdown",
+  () => {
+    let recording = false;
+    const advanceCalls: Array<number> = [];
+    const unmanagedThread = thread(ThreadId.make("thread:unmanaged"), null);
+    const managedThread = thread(threadId, botId);
+
+    const part1Ignored: Array<OrchestrationV2StoredEvent> = Array.from(
+      { length: 50 },
+      (_, index) => {
+        const seq = 101 + index;
+        if (index % 4 === 0) return storedEvent(seq, ignoredTurnItemEvent(seq));
+        if (index % 4 === 1) return storedEvent(seq, streamingAssistantMessageEvent(seq));
+        if (index % 4 === 2) {
+          return storedEvent(
+            seq,
+            event("run.updated", { ...terminalRun("completed"), status: "running" } as never),
+          );
+        }
+        return storedEvent(seq, {
+          ...event("runtime-request.updated", {
+            ...runtimeRequest("pending"),
+            id: `request:unmanaged:${seq}`,
+            threadId: unmanagedThread.id,
+          } as never),
+          threadId: unmanagedThread.id,
+        });
+      },
+    );
+    const handledAt151 = storedEvent(
+      151,
+      event("runtime-request.updated", {
+        ...runtimeRequest("pending"),
+        id: "request:handled-151",
+      } as never),
+    );
+    const part2BatchIgnored: Array<OrchestrationV2StoredEvent> = Array.from(
+      { length: 256 },
+      (_, index) => storedEvent(152 + index, ignoredTurnItemEvent(152 + index)),
+    );
+    const part3TailIgnored: Array<OrchestrationV2StoredEvent> = Array.from(
+      { length: 10 },
+      (_, index) => storedEvent(408 + index, ignoredTurnItemEvent(408 + index)),
+    );
+
+    const afterPart1 = Deferred.makeUnsafe<void>();
+    const releasePart2 = Deferred.makeUnsafe<void>();
+    const afterPart2 = Deferred.makeUnsafe<void>();
+    const releasePart3 = Deferred.makeUnsafe<void>();
+    const afterPart3 = Deferred.makeUnsafe<void>();
+
+    const eventSink: Partial<EventSink.EventSinkV2["Service"]> = {
+      latestSequence: () => Effect.succeed(100),
+      stream: () =>
+        Stream.fromIterable([...part1Ignored, handledAt151]).pipe(
+          Stream.concat(
+            Stream.unwrap(
+              Deferred.succeed(afterPart1, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePart2)),
+                Effect.as(Stream.fromIterable(part2BatchIgnored)),
+              ),
+            ),
+          ),
+          Stream.concat(
+            Stream.unwrap(
+              Deferred.succeed(afterPart2, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePart3)),
+                Effect.as(Stream.fromIterable(part3TailIgnored)),
+              ),
+            ),
+          ),
+          Stream.concat(
+            Stream.unwrap(Deferred.succeed(afterPart3, undefined).pipe(Effect.as(Stream.never))),
+          ),
+        ),
+    };
+
+    return withRouter(
+      {
+        threads: [managedThread, unmanagedThread],
+        eventSink,
+        onAdvanceRouterCursor: (_key, seq) => {
+          if (recording) advanceCalls.push(seq);
+        },
+      },
+      Effect.gen(function* () {
+        const router = yield* BotEventRouter.BotEventRouter;
+        const store = yield* BotStore.BotStore;
+        yield* store.createBot(bot(botId, "manager"));
+        yield* store.advanceRouterCursor("orchestration-events", 100);
+        recording = true;
+
+        const routerScope = yield* Scope.make();
+        yield* router.start().pipe(Scope.provide(routerScope));
+
+        // 50 ignored streaming events + 1 handled event -> exactly 1 cursor write at 151.
+        yield* Deferred.await(afterPart1);
+        assert.deepStrictEqual(advanceCalls, [151]);
+
+        // 256 ignored streaming events -> exactly 1 coalesced batch checkpoint at 407.
+        yield* Deferred.succeed(releasePart2, undefined);
+        yield* Deferred.await(afterPart2);
+        assert.deepStrictEqual(advanceCalls, [151, 407]);
+
+        // 10 more ignored streaming events -> 0 writes while running, 1 flush on scope close.
+        yield* Deferred.succeed(releasePart3, undefined);
+        yield* Deferred.await(afterPart3);
+        assert.deepStrictEqual(advanceCalls, [151, 407]);
+
+        yield* Scope.close(routerScope, Exit.void);
+        assert.deepStrictEqual(advanceCalls, [151, 407, 417]);
+        assert.equal(yield* store.getRouterCursor("orchestration-events"), 417);
+      }),
+    );
+  },
+);
+
+it.effect(
+  "does not block layer startup when reconcileNow blocks in findThread and interrupts cleanly on scope close",
+  () => {
+    const findThreadEntered = Deferred.makeUnsafe<void>();
+    const releaseFindThread = Deferred.makeUnsafe<void>();
+
+    return withRouter(
+      {
+        threads: [thread()],
+        findThread: (_id, fallback) =>
+          Deferred.succeed(findThreadEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseFindThread)),
+            Effect.andThen(fallback()),
+          ),
+      },
+      Effect.gen(function* () {
+        const router = yield* BotEventRouter.BotEventRouter;
+        const startedLayer = Layer.effectDiscard(router.start());
+        const startScope = yield* Scope.make();
+
+        // Layer construction must return immediately even though findThread is blocked.
+        yield* Layer.buildWithScope(startedLayer, startScope);
+        yield* Deferred.await(findThreadEntered);
+
+        // Scope close must interrupt the blocked reconciliation fiber cleanly.
+        yield* Scope.close(startScope, Exit.void);
+      }),
+    );
+  },
+);
+
+it.effect(
+  "falls back to sequence 0 and stays subscribed when startup cursor or latestSequence reads fail",
+  () => {
+    const plainThread = thread(threadId, null);
+    const runGetCursorFailureCase = Effect.gen(function* () {
+      const streamCalls: Array<{ readonly afterSequence?: number | undefined } | undefined> = [];
+      let latestSequenceCalled = false;
+      let cursorReads = 0;
+      const cursorAt501 = Deferred.makeUnsafe<void>();
+      const stored: Array<OrchestrationV2StoredEvent> = [
+        storedEvent(450, mentionMessageEvent("msg:downtime-mention", botId, threadId)),
+        storedEvent(501, mentionMessageEvent("msg:live-after-cursor-err", botId, threadId)),
+      ];
+
+      yield* withRouter(
+        {
+          threads: [plainThread],
+          getRouterCursor: (key, fallback) => {
+            cursorReads += 1;
+            if (cursorReads === 1) {
+              return Effect.fail(
+                new BotStore.BotStoreError({
+                  operation: "bot_router_cursor.get",
+                  cause: new Error("SQLITE_BUSY"),
+                }),
+              );
+            }
+            return fallback();
+          },
+          eventSink: {
+            latestSequence: () => {
+              latestSequenceCalled = true;
+              return Effect.succeed(500);
+            },
+            stream: (input) => {
+              streamCalls.push(input);
+              const afterSequence = input?.afterSequence ?? 0;
+              return Stream.fromIterable(
+                stored.filter((entry) => entry.sequence > afterSequence),
+              ).pipe(Stream.concat(Stream.never));
+            },
+          },
+          onAdvanceRouterCursor: (_key, seq) => {
+            if (seq >= 501) Deferred.doneUnsafe(cursorAt501, Exit.void);
+          },
+        },
+        Effect.gen(function* () {
+          const router = yield* BotEventRouter.BotEventRouter;
+          const store = yield* BotStore.BotStore;
+          yield* store.createBot(bot(botId, "manager"));
+
+          yield* router.start();
+          yield* Deferred.await(cursorAt501);
+
+          assert.isFalse(latestSequenceCalled);
+          assert.deepStrictEqual(streamCalls, [{ afterSequence: 0 }]);
+          const items = yield* store.listInboxItems({ botId });
+          assert.deepStrictEqual(
+            items.map((item) => JSON.parse(item.payloadJson ?? "null")?.messageId),
+            ["msg:downtime-mention", "msg:live-after-cursor-err"],
+          );
+          assert.equal(yield* store.getRouterCursor("orchestration-events"), 501);
+        }),
+      );
+    });
+
+    const runLatestSequenceFailureCase = Effect.gen(function* () {
+      const streamCalls: Array<{ readonly afterSequence?: number | undefined } | undefined> = [];
+      const cursorAt501 = Deferred.makeUnsafe<void>();
+      const stored: Array<OrchestrationV2StoredEvent> = [
+        storedEvent(501, mentionMessageEvent("msg:live-after-latest-err", botId, threadId)),
+      ];
+
+      yield* withRouter(
+        {
+          threads: [plainThread],
+          eventSink: {
+            latestSequence: () =>
+              Effect.fail(new EventSink.EventSinkStreamError({ cause: new Error("SQLITE_BUSY") })),
+            stream: (input) => {
+              streamCalls.push(input);
+              const afterSequence = input?.afterSequence ?? 0;
+              return Stream.fromIterable(
+                stored.filter((entry) => entry.sequence > afterSequence),
+              ).pipe(Stream.concat(Stream.never));
+            },
+          },
+          onAdvanceRouterCursor: (_key, seq) => {
+            if (seq >= 501) Deferred.doneUnsafe(cursorAt501, Exit.void);
+          },
+        },
+        Effect.gen(function* () {
+          const router = yield* BotEventRouter.BotEventRouter;
+          const store = yield* BotStore.BotStore;
+          yield* store.createBot(bot(botId, "manager"));
+
+          yield* router.start();
+          yield* Deferred.await(cursorAt501);
+
+          assert.deepStrictEqual(streamCalls, [{ afterSequence: 0 }]);
+          const items = yield* store.listInboxItems({ botId });
+          assert.deepStrictEqual(
+            items.map((item) => JSON.parse(item.payloadJson ?? "null")?.messageId),
+            ["msg:live-after-latest-err"],
+          );
+          assert.equal(yield* store.getRouterCursor("orchestration-events"), 501);
+        }),
+      );
+    });
+
+    return Effect.andThen(runGetCursorFailureCase, runLatestSequenceFailureCase);
+  },
 );

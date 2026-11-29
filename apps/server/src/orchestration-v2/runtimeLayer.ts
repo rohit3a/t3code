@@ -488,7 +488,12 @@ const layerBotEventRouterStarted = Layer.effectDiscard(
   Layer.provideMerge(BotEventRouter.layer),
   Layer.provideMerge(layerBotsProduction),
   Layer.provide(
-    Layer.mergeAll(layerOrchestratorProvided, ProjectionStore.layer, ProjectStore.layer),
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      layerEventSink,
+      ProjectionStore.layer,
+      ProjectStore.layer,
+    ),
   ),
 );
 
