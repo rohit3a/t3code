@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -26,10 +26,10 @@ import {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import type { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { Archive, ArrowRightLeft, MoreHorizontal, Pencil, SlidersHorizontal } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import ChatView from "~/components/ChatView";
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
@@ -127,10 +127,6 @@ import {
   runBotPlaybookNow,
   unwrapBotCommandResult,
 } from "./BotWorkspaceView.logic";
-
-const EMPTY_MODEL_SELECTION_ATOM = Atom.make<ModelSelection | null>(null).pipe(
-  Atom.withLabel("web-bot-workspace:empty-default-model"),
-);
 
 function queryData<A>(result: { data: unknown }, fallback: A): A {
   return (result.data as A | undefined) ?? fallback;
@@ -235,6 +231,8 @@ function BotWorkspace({
   const environmentId = usePrimaryEnvironmentId();
   const threadShells = useQuietThreadShells();
   const projects = useProjects();
+  // Read before Manage opens: a playbook run or schedule picks its model as soon as it's clicked.
+  const botsDefaultModelSelection = useAtomValue(botsDefaultModelSelectionAtom);
   const browserProfiles = useClientSettings((settings) =>
     resolveBrowserProfiles(settings.browserProfiles),
   );
@@ -262,6 +260,30 @@ function BotWorkspace({
   const [handoffDialogVersion, setHandoffDialogVersion] = useState(0);
   const [manageOpen, setManageOpen] = useState(false);
   const [manageTab, setManageTab] = useState<BotWorkspaceTabId>("threads");
+  const registry = useContext(RegistryContext);
+  // A closed tab's lists skip live refreshes, so a copy cached seconds ago would still count as
+  // fresh. Showing the tab again re-reads them.
+  const refreshManageTab = (tab: BotWorkspaceTabId) => {
+    const atoms: ReadonlyArray<Atom.Atom<unknown>> =
+      tab === "threads"
+        ? [botHandoffsAtom(bot.id), botManagedThreadsAtom(bot.id)]
+        : tab === "memory"
+          ? [botMemoryAtom(bot.id)]
+          : tab === "playbooks"
+            ? [botMemoryAtom(bot.id), botPlaybooksAtom(bot.id)]
+            : tab === "browser"
+              ? [botPlaybooksAtom(bot.id)]
+              : [];
+    for (const atom of atoms) registry.refresh(atom);
+  };
+  const changeManageOpen = (open: boolean) => {
+    if (open && !manageOpen) refreshManageTab(manageTab);
+    setManageOpen(open);
+  };
+  const changeManageTab = (tab: BotWorkspaceTabId) => {
+    if (manageOpen && tab !== manageTab) refreshManageTab(tab);
+    setManageTab(tab);
+  };
   const [recording, setRecording] = useState<BotShowMeRecordingState>({ status: "idle" });
   const [respondingIds, setRespondingIds] = useState<ReadonlySet<string>>(new Set());
   const [ensuredMainThreadId, setEnsuredMainThreadId] = useState<ThreadId | null>(null);
@@ -290,11 +312,6 @@ function BotWorkspace({
   const playbooksNeeded = manageOpen && (manageTab === "playbooks" || manageTab === "browser");
   const schedulesNeeded = manageOpen && manageTab === "schedules";
   const connectedAppsNeeded = (manageOpen && manageTab === "ecosystem") || editorOpen;
-  const botsDefaultModelSelection = useAtomValue(
-    manageOpen && (manageTab === "playbooks" || manageTab === "schedules")
-      ? botsDefaultModelSelectionAtom
-      : EMPTY_MODEL_SELECTION_ATOM,
-  );
   const memoryQuery = useEnvironmentQuery(memoryNeeded ? botMemoryAtom(bot.id) : null);
   const playbooksQuery = useEnvironmentQuery(playbooksNeeded ? botPlaybooksAtom(bot.id) : null);
   const handoffsQuery = useEnvironmentQuery(threadsTabActive ? botHandoffsAtom(bot.id) : null);
@@ -675,7 +692,7 @@ function BotWorkspace({
             <Button
               aria-expanded={manageOpen}
               aria-haspopup="dialog"
-              onClick={() => setManageOpen(true)}
+              onClick={() => changeManageOpen(true)}
               size="xs"
               variant="outline"
             >
@@ -756,7 +773,7 @@ function BotWorkspace({
         )}
       </div>
 
-      <Sheet onOpenChange={setManageOpen} open={manageOpen}>
+      <Sheet onOpenChange={changeManageOpen} open={manageOpen}>
         <SheetPopup className="max-w-3xl" side="right">
           <SheetHeader className="sr-only">
             <SheetTitle>{gt("Manage {name}", { name: bot.name })}</SheetTitle>
@@ -781,7 +798,7 @@ function BotWorkspace({
             }}
             managedThreads={managedThreads}
             memoryFiles={memoryFiles}
-            onActiveTabChange={setManageTab}
+            onActiveTabChange={changeManageTab}
             onAddSkill={onAddSkill}
             onCreateDedicatedBrowserProfile={onCreateDedicatedBrowserProfile}
             onCreateSchedule={onCreateSchedule}

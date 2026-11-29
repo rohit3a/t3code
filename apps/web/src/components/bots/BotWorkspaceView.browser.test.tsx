@@ -52,11 +52,15 @@ const fixture = vi.hoisted(() => {
     subscribedKinds: new Set<string>(),
     lastRenderKinds: new Set<string>(),
     lastRenderAtoms: new Set<string>(),
+    refreshedKinds: [] as string[],
   };
 });
 
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
+  RegistryContext: (await import("react")).createContext({
+    refresh: (atom: { readonly kind: string }) => fixture.refreshedKinds.push(atom.kind),
+  }),
   useAtomValue: (atom: unknown) => {
     if (typeof atom === "string") {
       fixture.lastRenderAtoms.add(atom);
@@ -182,7 +186,7 @@ vi.mock("~/state/bots", () => {
 });
 vi.mock("./BotModelPicker", () => ({ BotPreferredModelPicker: () => null }));
 
-it("does not mount manage-sheet queries while Manage is closed and loads them on demand", async () => {
+it("does not mount manage-sheet queries while Manage is closed and loads them on demand, but always reads the default model", async () => {
   fixture.subscribedKinds.clear();
   fixture.lastRenderKinds.clear();
   fixture.lastRenderAtoms.clear();
@@ -190,14 +194,14 @@ it("does not mount manage-sheet queries while Manage is closed and loads them on
 
   await expect.element(page.getByText("chat-view")).toBeVisible();
   expect([...fixture.subscribedKinds]).toEqual(["inbox"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
 
   fixture.lastRenderKinds.clear();
   fixture.lastRenderAtoms.clear();
   await userEvent.click(page.getByRole("button", { name: "Manage" }));
   await expect.element(page.getByRole("tab", { name: "Threads" })).toBeVisible();
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["handoffs", "inbox", "managed-threads"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
   expect(fixture.subscribedKinds.has("memory")).toBe(false);
   expect(fixture.subscribedKinds.has("playbooks")).toBe(false);
   expect(fixture.subscribedKinds.has("scheduled-tasks")).toBe(false);
@@ -208,14 +212,14 @@ it("does not mount manage-sheet queries while Manage is closed and loads them on
   await userEvent.click(page.getByRole("tab", { name: "Memory" }));
   await expect.element(page.getByRole("tab", { name: "Memory", selected: true })).toBeVisible();
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["inbox", "memory"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
 
   fixture.lastRenderKinds.clear();
   fixture.lastRenderAtoms.clear();
   await userEvent.click(page.getByRole("tab", { name: "Browser" }));
   await expect.element(page.getByRole("tab", { name: "Browser", selected: true })).toBeVisible();
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["inbox", "playbooks"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
 
   fixture.lastRenderKinds.clear();
   fixture.lastRenderAtoms.clear();
@@ -236,7 +240,7 @@ it("does not mount manage-sheet queries while Manage is closed and loads them on
   await userEvent.click(page.getByRole("tab", { name: "Apps" }));
   await expect.element(page.getByRole("tab", { name: "Apps", selected: true })).toBeVisible();
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["connected-apps", "inbox"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
 
   // Closing Manage tears down all Manage queries, leaving only inbox live.
   fixture.lastRenderKinds.clear();
@@ -246,7 +250,7 @@ it("does not mount manage-sheet queries while Manage is closed and loads them on
     .element(page.getByRole("button", { name: "Manage" }))
     .toHaveAttribute("aria-expanded", "false");
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["inbox"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
 
   // Opening Edit Bot mounts connected-apps without mounting other Manage queries.
   fixture.lastRenderKinds.clear();
@@ -255,5 +259,31 @@ it("does not mount manage-sheet queries while Manage is closed and loads them on
   await userEvent.click(page.getByRole("menuitem", { name: /Edit bot/ }));
   await expect.element(page.getByRole("dialog")).toBeVisible();
   expect([...fixture.lastRenderKinds].toSorted()).toEqual(["connected-apps", "inbox"]);
-  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(false);
+  expect(fixture.lastRenderAtoms.has("bots-default-model")).toBe(true);
+});
+
+it("re-reads a Manage tab's cached lists when the tab is shown again", async () => {
+  fixture.refreshedKinds.length = 0;
+  await using _screen = await render(<BotWorkspaceView botId={BotId.make("bot:a")} />);
+  await expect.element(page.getByText("chat-view")).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual([]);
+
+  await userEvent.click(page.getByRole("button", { name: "Manage" }));
+  await expect.element(page.getByRole("tab", { name: "Threads" })).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual(["handoffs", "managed-threads"]);
+
+  fixture.refreshedKinds.length = 0;
+  await userEvent.click(page.getByRole("tab", { name: "Playbooks" }));
+  await expect.element(page.getByRole("tab", { name: "Playbooks", selected: true })).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual(["memory", "playbooks"]);
+
+  fixture.refreshedKinds.length = 0;
+  await userEvent.keyboard("{Escape}");
+  await expect
+    .element(page.getByRole("button", { name: "Manage" }))
+    .toHaveAttribute("aria-expanded", "false");
+  expect(fixture.refreshedKinds).toEqual([]);
+  await userEvent.click(page.getByRole("button", { name: "Manage" }));
+  await expect.element(page.getByRole("tab", { name: "Playbooks", selected: true })).toBeVisible();
+  expect(fixture.refreshedKinds).toEqual(["memory", "playbooks"]);
 });
