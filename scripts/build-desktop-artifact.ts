@@ -46,6 +46,7 @@ import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
 import { r3ReleaseFeed, R3_RELEASE_TEAM } from "@t3tools/shared/r3ReleaseFeed";
 import { planR3Release, r3AppImageArtifactName } from "./r3-release/model.ts";
+import { r3WindowsBuildConfig } from "./r3-release/windowsIdentity.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -993,6 +994,7 @@ interface ResolvedBuildOptions {
 
 interface StagePackageJson {
   readonly name: string;
+  readonly productName?: string;
   readonly version: string;
   readonly buildVersion: string;
   readonly t3codeCommitHash: string;
@@ -3163,6 +3165,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
     };
+    if (flavor === "r3") Object.assign(buildConfig, r3WindowsBuildConfig(buildConfig.nsis));
     const winConfig: Record<string, unknown> = {
       target: [target],
       icon: "icon.ico",
@@ -4123,6 +4126,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       : undefined;
   const stagePackageJson: StagePackageJson = {
     name: "t3code",
+    // Electron names the app's Keychain and keyring secret after this; R3 must never share T3's.
+    ...(options.flavor === "r3" ? { productName: DESKTOP_FLAVOR_IDENTITIES.r3.productName } : {}),
     version: appVersion,
     buildVersion: appVersion,
     t3codeCommitHash: commitHash,

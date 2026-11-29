@@ -2,7 +2,7 @@
 
 R3 Code is an unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code) that adds **Bots**: persistent agents with their own thread, memory, playbooks and schedules. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
-**Download R3 Code for Mac or Linux from [rohit3a/r3-code-releases](https://github.com/rohit3a/r3-code-releases)**, which also covers install steps and what Bots add.
+**Download R3 Code for Mac, Linux or Windows (preview) from [rohit3a/r3-code-releases](https://github.com/rohit3a/r3-code-releases)**, which also covers install steps and what Bots add.
 
 ## This repository
 

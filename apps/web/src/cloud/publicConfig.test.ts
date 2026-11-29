@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig, isCloudConnectUiEnabled } from "./publicConfig.ts";
+import { hasCloudPublicConfig } from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -74,50 +74,5 @@ describe("hasCloudPublicConfig", () => {
 
       expect(hasCloudPublicConfig()).toBe(true);
     });
-  });
-});
-
-describe("isCloudConnectUiEnabled", () => {
-  beforeEach(() => {
-    vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "pk_test_example");
-    vi.stubEnv("VITE_CLERK_JWT_TEMPLATE", "t3-relay");
-    vi.stubEnv("VITE_T3CODE_RELAY_URL", "https://relay.example.test");
-  });
-
-  it("hides cloud connect UI in the R3 Code flavor even when Clerk is configured", () => {
-    vi.stubGlobal("window", {
-      location: new URL("https://app.example.com"),
-      desktopBridge: {
-        getAppBranding: () => ({
-          baseName: "R3 Code",
-          stageLabel: "Beta",
-          displayName: "R3 Code (Beta)",
-        }),
-      },
-    });
-
-    expect(isCloudConnectUiEnabled()).toBe(false);
-  });
-
-  it("keeps cloud connect UI enabled in standard builds when Clerk is configured", () => {
-    vi.stubGlobal("window", {
-      location: new URL("https://app.example.com"),
-      desktopBridge: {
-        getAppBranding: () => ({
-          baseName: "T3 Code",
-          stageLabel: "Beta",
-          displayName: "T3 Code (Beta)",
-        }),
-      },
-    });
-
-    expect(isCloudConnectUiEnabled()).toBe(true);
-  });
-
-  it("stays disabled in standard builds when cloud public config is missing", () => {
-    vi.stubEnv("VITE_CLERK_PUBLISHABLE_KEY", "");
-    vi.stubGlobal("window", { location: new URL("https://app.example.com") });
-
-    expect(isCloudConnectUiEnabled()).toBe(false);
   });
 });

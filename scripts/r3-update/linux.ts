@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { command, failure, run, start, waitFor } from "./io.ts";
 import { descendantPids, readAsarFile, type Bundle } from "./macos.ts";
@@ -397,14 +398,60 @@ const virtualDisplay = Effect.fn("r3Update.virtualDisplay")(function* () {
   return yield* failure("start Xvfb", "no free display between :140 and :199");
 });
 
+const SMOKE_TEMP_PREFIX = "r3-update-smoke-";
+// Linux AF_UNIX sun_path holds 107 bytes plus NUL; Chromium binds its singleton socket inside
+// TMPDIR at `scoped_dirXXXXXX/SingletonSocket` or `.org.chromium.Chromium.XXXXXX/SingletonSocket`.
+const UNIX_SOCKET_PATH_MAX_BYTES = 107;
+const CHROMIUM_SOCKET_SUFFIX_BYTES = Buffer.byteLength(
+  "/.org.chromium.Chromium.XXXXXX/SingletonSocket",
+  "utf8",
+);
+const MKDTEMP_RANDOM_SUFFIX_BYTES = 6;
+const MAX_SMOKE_HOME_BYTES = UNIX_SOCKET_PATH_MAX_BYTES - CHROMIUM_SOCKET_SUFFIX_BYTES;
+const DEFAULT_SMOKE_TEMP_FALLBACKS = ["/tmp", "/var/tmp"] as const;
+
+export const makeSmokeTempDir = Effect.fn("r3Update.makeSmokeTempDir")(function* (
+  fallbacks: ReadonlyArray<string> = DEFAULT_SMOKE_TEMP_FALLBACKS,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const env = yield* HostProcess.Environment;
+  const preferred = [env.TMPDIR, env.TMP, env.TEMP].find(
+    (value): value is string => value !== undefined && value.length > 0,
+  );
+  const candidates = preferred === undefined ? fallbacks : [preferred, ...fallbacks];
+  const sampleName = `${SMOKE_TEMP_PREFIX}${"X".repeat(MKDTEMP_RANDOM_SUFFIX_BYTES)}`;
+  const tried = new Set<string>();
+  let lastError: string | undefined;
+
+  for (const candidate of candidates) {
+    const real = yield* fs.realPath(candidate).pipe(Effect.option);
+    if (Option.isNone(real) || tried.has(real.value)) continue;
+    tried.add(real.value);
+    if (Buffer.byteLength(path.join(real.value, sampleName), "utf8") > MAX_SMOKE_HOME_BYTES) {
+      continue;
+    }
+    const created = yield* fs
+      .makeTempDirectoryScoped({ directory: real.value, prefix: SMOKE_TEMP_PREFIX })
+      .pipe(Effect.result);
+    if (Result.isSuccess(created)) return created.success;
+    lastError = created.failure.message;
+  }
+
+  const baseDetail = `no writable temp directory short enough for Chromium's ${UNIX_SOCKET_PATH_MAX_BYTES}-byte Unix socket path limit`;
+  return yield* failure(
+    "create R3 smoke temp directory",
+    lastError === undefined ? baseDetail : `${baseDetail} (last error: ${lastError})`,
+  );
+});
+
 export const smokeTest = Effect.fn("r3Update.linuxSmokeTest")(function* (
   bundle: Bundle,
   realHome: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const dir = yield* fs.makeTempDirectoryScoped({ prefix: "r3-update-smoke-" });
-  const home = yield* fs.realPath(dir);
+  const home = yield* makeSmokeTempDir();
   const realT3 = path.join(realHome, ".t3");
   const result = yield* Effect.scoped(
     Effect.gen(function* () {

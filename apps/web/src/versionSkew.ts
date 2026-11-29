@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import { msg } from "gt-react";
 
 import { APP_VERSION } from "./branding";
+import { isOtherAppServer } from "./r3/otherAppServer";
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 import { m, type MessageResolver } from "./i18n/messages";
 
@@ -56,6 +57,7 @@ export function resolveVersionMismatch(
   if (!normalizedClientVersion || !normalizedServerVersion) {
     return null;
   }
+  if (isOtherAppServer(normalizedServerVersion, normalizedClientVersion)) return null;
 
   const clientCore = versionCore(normalizedClientVersion);
   const serverCore = versionCore(normalizedServerVersion);

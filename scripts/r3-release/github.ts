@@ -9,6 +9,7 @@ import { R3_RELEASE_REPOSITORY } from "@t3tools/shared/r3ReleaseFeed";
 import { command, failure, formatJson, run } from "../r3-update/io.ts";
 import { Manifest, manifestPlatform } from "./artifacts.ts";
 import {
+  isOptionalR3Platform,
   planR3Release,
   R3_PLATFORMS,
   releaseAssetNames,
@@ -202,9 +203,10 @@ const isSealed = (release: GitHubRelease, manifest: Manifest) => {
 };
 
 /**
- * Why `release` cannot be published, or undefined once every platform's seal is present and every
- * asset each seal lists is uploaded with the sealed size and digest. `seals` maps each platform to
- * its downloaded seal, already checked against the seal asset's digest.
+ * Why `release` cannot be published, or undefined once every required platform is sealed and each
+ * seal's assets are uploaded with the sealed size and digest. An optional platform may be absent,
+ * but any of its assets makes it required. `seals` holds each platform's downloaded seal, already
+ * checked against the seal asset's digest.
  */
 export function unpublishableReason(
   release: GitHubRelease,
@@ -217,6 +219,12 @@ export function unpublishableReason(
   if (unknown) return `${unknown.name} is not an R3 release asset`;
   for (const platform of R3_PLATFORMS) {
     const seal = seals.get(platform);
+    if (!seal && isOptionalR3Platform(platform)) {
+      const names = new Set([...releaseAssetNames(plan, platform), sealAssetName(platform)]);
+      const partial = release.assets.find(({ name }) => names.has(name));
+      if (!partial) continue;
+      return `the ${platform} set is not sealed (${partial.name} is there); finish its --draft step or delete its assets on GitHub`;
+    }
     if (!seal) return `the ${platform} set is not sealed; finish its --draft step first`;
     if (
       seal.tag !== plan.tag ||
@@ -355,6 +363,14 @@ export const draftRelease = Effect.fn("r3Release.draft")(function* (input: {
   let release = yield* findRelease(plan.tag, env);
   if (release && !release.isDraft)
     return yield* failure("draft R3 release", `${plan.tag} is already published`);
+  const platform = manifestPlatform(manifest);
+  // An optional set joins the draft its required sets made, at that draft's source commit.
+  if (!release && isOptionalR3Platform(platform)) {
+    return yield* failure(
+      "draft R3 release",
+      `there is no draft ${plan.tag}; draft the macOS or Linux set first, then attach the ${platform} set`,
+    );
+  }
   if (!release) {
     yield* ensureNewerRelease(plan, env);
     const body = [

@@ -196,7 +196,8 @@ export const smokeTest = Effect.fn("r3Update.smokeTest")(function* (
   };
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
-      const child = yield* start(bundle.executable, [], {
+      // Its home has no keychain, so a real one would make macOS ask the user to create one.
+      const child = yield* start(bundle.executable, ["--use-mock-keychain"], {
         cwd: home,
         env,
         isolated: true,

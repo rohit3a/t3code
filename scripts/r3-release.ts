@@ -28,6 +28,7 @@ import {
   withoutAppleSigning,
   withoutGitHubAuth,
 } from "./r3-release/signing.ts";
+import { connectBuildEnv } from "./r3-release/connectConfig.ts";
 import { detachedReleaseWorktree, resolveReleaseSource, tool } from "./r3-release/source.ts";
 
 const bool = (name: string, description: string) =>
@@ -124,7 +125,13 @@ const cli = Command.make(
             : hostPlatform === "linux" && (yield* HostProcess.Architecture) === "x64"
               ? "linux"
               : undefined;
-        if (!platform) return yield* failure("build R3 release", "macOS or Linux x64 is required");
+        if (!platform)
+          return yield* failure(
+            "build R3 release",
+            hostPlatform === "win32"
+              ? "build Windows with node scripts/r3-release-windows.ts"
+              : "macOS or Linux x64 is required",
+          );
         const root = yield* fs.realPath(yield* path.fromFileUrl(new URL("..", import.meta.url)));
         const buildEnv = withoutGitHubAuth(env);
         const sourceCommit = yield* resolveReleaseSource({
@@ -151,6 +158,7 @@ const cli = Command.make(
           : yield* fs.makeTempDirectory({ prefix: `r3-release-${plan.tag}-` });
         const directory = yield* fs.realPath(outputDir);
         const source = yield* detachedReleaseWorktree(root, sourceCommit, buildEnv);
+        const connectEnv = yield* connectBuildEnv(source);
         const home = yield* fs.makeTempDirectoryScoped({ prefix: "r3-release-home-" });
         const buildPath = [path.join(source, "node_modules", ".bin"), buildEnv.PATH]
           .filter(Boolean)
@@ -173,7 +181,12 @@ const cli = Command.make(
         );
         if (platform === "linux") {
           yield* Console.log("Building the R3 Code AppImage in the Linux builder");
-          yield* buildLinuxArtifacts({ source, output: directory, version: plan.version });
+          yield* buildLinuxArtifacts({
+            source,
+            output: directory,
+            version: plan.version,
+            env: connectEnv,
+          });
           const manifest = yield* verifyLinuxReleaseArtifacts(directory, plan, sourceCommit);
           yield* Console.log("Smoke testing the R3 Code AppImage");
           yield* inspectAppImage(path.join(directory, plan.appImage)).pipe(
@@ -222,6 +235,7 @@ const cli = Command.make(
                 source,
                 {
                   ...signerEnv,
+                  ...connectEnv,
                   T3CODE_DESKTOP_SKIP_BUILD: "false",
                   T3CODE_DESKTOP_KEEP_STAGE: "false",
                 },

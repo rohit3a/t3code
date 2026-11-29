@@ -60,11 +60,14 @@ export const buildLinuxArtifacts = Effect.fn("r3Release.buildLinuxArtifacts")(fu
   readonly source: string;
   readonly output: string;
   readonly version: string;
+  /** T3 Connect's public build settings. */
+  readonly env: Readonly<Record<string, string>>;
 }) {
   yield* runInLinuxBuilder({
     cwd: input.source,
     mounts: [yield* gitCommonDir(input.source), input.output],
     env: builderEnv(input.source, {
+      ...input.env,
       T3CODE_DESKTOP_SKIP_BUILD: "false",
       T3CODE_DESKTOP_KEEP_STAGE: "false",
     }),

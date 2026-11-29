@@ -13,6 +13,25 @@ Initialize the public `rohit3a/r3-code-releases` repository with a default branc
 
 Start at revision `1` for each upstream tag and increment the final number for R3-only fixes. Nightly retains `nightly` as its first SemVer prerelease identifier. The stable feed uses GitHub's Latest regular release. Separate tracks retain the standard desktop migration checks for switching tracks.
 
+### Release on GitHub Actions
+
+Releases build on GitHub's hosted runners, not on a maintainer's machine. The "Release R3 Code" workflow (`release.yml`) in rohit3a/r3-code-releases takes a tag and a pushed rohit3a/t3code commit:
+
+```sh
+gh workflow run release.yml -R rohit3a/r3-code-releases \
+  -f tag=v0.1.14-nightly.20261128.5413.r3.3 -f commit=<40-hex source sha> -f publish=true
+```
+
+- **Linux** (`ubuntu-24.04`) runs the compatibility gate, builds and smoke-tests the AppImage, and creates the draft.
+- **macOS** (`macos-26`, for Xcode 26) runs the same gate and builds, signs, notarizes and smoke-tests the app. It then adds its set to that draft.
+- **Windows** (`windows-2025`) builds and smoke-tests the preview installer beside official T3 Code, then adds its set.
+- **Publish** runs only with `publish=true` and only after all three sets are sealed on the draft. With `publish=false` the draft waits for `node scripts/r3-release.ts --publish`, or for a dispatch with `publish=true`.
+- **Full test suite** runs alongside for information and never blocks a release.
+
+The repository is public, and every job uses a standard runner label, which GitHub runs free. No job uploads Actions artifacts or uses the Actions cache: jobs hand files to each other through the draft. Never switch a job to a larger runner, which GitHub bills even on public repositories. The Apple signing values below are that repository's Actions secrets, and only the macOS build step reads them. The workflow runs only when dispatched, never for a pull request.
+
+The local commands below still work for building a set by hand.
+
 Use Node 26.13.1, pnpm, the macOS build tools, and an authenticated, current GitHub CLI with release access (distribution packages such as Ubuntu's gh 2.46 omit release asset digests; install gh from https://cli.github.com). Inject the following into the build command environment through your secret provider.
 
 - `APPLE_CERTIFICATE` is the base64 Developer ID Application PKCS#12 for team `BHAM5T9649`.
@@ -47,7 +66,7 @@ node scripts/r3-release.ts --publish \
 
 Run `--publish` after approving the exact draft. Omitting all three mode flags builds and creates a draft in one command. Keep the verified output through approval so the publisher can match it to the uploaded assets.
 
-One tag carries a macOS set and a Linux set. Each host builds and drafts its own set from the same source commit. A draft step uploads its set's seal, `r3-release-mac.json` or `r3-release-linux.json`, only after every asset in the set is uploaded and verified. `--publish` downloads both seals and refuses the draft until both are present and every sealed asset matches. It also refuses any asset that is not part of a set, so an interrupted upload can never be published. Rerun the same `--draft` command to finish an interrupted set. If an asset of an unsealed set must be replaced, delete it on GitHub first.
+One tag carries a macOS set, a Linux set and, optionally, a Windows set. Each host builds and drafts its own set from the same source commit. A draft step uploads its set's seal, `r3-release-mac.json`, `r3-release-linux.json` or `r3-release-windows.json`, only after every asset in the set is uploaded and verified. `--publish` refuses the draft until the macOS and Linux seals are present and every sealed asset matches. It accepts a draft with no Windows assets, but refuses one with part of a Windows set. It also refuses any asset that is not part of a set, so an interrupted upload can never be published. Rerun the same `--draft` command to finish an interrupted set. If an asset of an unsealed set must be replaced, delete it on GitHub first.
 
 ### Linux x64
 
@@ -72,6 +91,14 @@ The dry run installs dependencies in the container, runs `bots:compat` on the ho
 The AppImage has no version in its name, so electron-updater replaces the installed copy in place. Install the first one with `pnpm r3:install-linux /path/to/R3-Code-Nightly-x86_64.AppImage`. It copies the AppImage to `~/Applications/R3-Code.AppImage` and adds an R3 Code launcher to the app menu. R3 keeps its data in `~/.r3-code`, its Electron profile in `~/.config/r3code`, its server compile cache in `~/.cache/r3code` and its update downloads in `~/.cache/r3code-updater`. It starts its port scan at 3774 and registers only `r3code://`, so it runs beside official T3 Code. It also ignores a `T3CODE_HOME` that names `~/.t3`, which T3 Code exports to its terminals and agents, so starting R3 from one of them keeps R3's data separate.
 
 Install the first Developer ID DMG manually over the existing R3 Code app. The bundle ID remains `com.rohit3a.r3code` and the data stays in `~/.r3-code`. macOS prompts again on first access to protected folders after the signing identity changes. Later updates signed by the same team retain those grants.
+
+### Windows x64 (unsigned preview)
+
+The Windows set is one unsigned per-user NSIS installer, `R3-Code-<version>-x64.exe`, sealed by `r3-release-windows.json`. It has no updater feed, and R3 on Windows doesn't update itself: its update panel points to the releases page.
+
+The release workflow's Windows job builds it on a hosted `windows-2025` runner with `node scripts/r3-release-windows.ts`. It builds the installer, installs official T3 Code and then R3 silently, and checks R3's install folder (`%LOCALAPPDATA%\Programs\r3code`), NSIS GUID, uninstall and Start-menu entries, and provenance. It opens a terminal through the installed node-pty and has the resource monitor sample a process. It starts R3 with a temporary profile and an inherited `T3CODE_HOME` naming that profile's `.t3`, checks that it serves on port 3774 and keeps its data in the profile's `.r3-code`, then quits and uninstalls it and checks that T3 Code is untouched. It then waits for the draft and attaches its set with `node scripts/r3-release.ts --draft`.
+
+R3 on Windows keeps its data in `%USERPROFILE%\.r3-code` and its Electron profile in `%APPDATA%\r3code`. It installs beside T3 Code and never replaces or removes it. It doesn't add a `t3` command to PATH, so T3 Code's `t3` keeps working, and like T3 Code's installer it doesn't register a URL scheme with Windows. The installer doesn't bundle upstream's WSL runtime. R3's WSL backend is untested and not yet separated from T3 Code's.
 
 ## Local maintainer updater
 

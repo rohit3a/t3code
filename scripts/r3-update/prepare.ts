@@ -24,6 +24,7 @@ import {
   writeJson,
   type UpdatePaths,
 } from "./io.ts";
+import { connectBuildEnv } from "../r3-release/connectConfig.ts";
 import { planR3Release } from "../r3-release/model.ts";
 import { migrationIds, planBuild, R3_DIST_DIR } from "./model.ts";
 import { buildLinuxArtifacts, installLinuxDependencies } from "../r3-release/linux.ts";
@@ -305,8 +306,14 @@ export const prepare = Effect.fn("r3Update.prepare")(function* (input: {
     const output = R3_DIST_DIR;
     yield* fs.makeDirectory(output, { recursive: true, mode: 0o700 });
     const out = yield* fs.makeTempDirectory({ directory: output, prefix: `${release.tag}-` });
+    const connectEnv = yield* connectBuildEnv(worktree);
     if (platform === "linux") {
-      yield* buildLinuxArtifacts({ source: worktree, output: out, version: release.tag.slice(1) });
+      yield* buildLinuxArtifacts({
+        source: worktree,
+        output: out,
+        version: release.tag.slice(1),
+        env: connectEnv,
+      });
     } else {
       yield* Console.log(
         yield* command(
@@ -327,6 +334,7 @@ export const prepare = Effect.fn("r3Update.prepare")(function* (input: {
             cwd: worktree,
             env: {
               ...gateEnv,
+              ...connectEnv,
               T3CODE_DESKTOP_OUTPUT_DIR: out,
               T3CODE_DESKTOP_SKIP_BUILD: "false",
               R3_CODESIGN_IDENTITY: input.signingIdentity ?? "",

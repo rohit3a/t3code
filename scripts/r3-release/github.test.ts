@@ -48,6 +48,7 @@ const draft = (
 });
 const mac = manifestFor("mac");
 const linux = manifestFor("linux");
+const windows = manifestFor("windows");
 const seals = new Map<R3Platform, Manifest>([
   ["mac", mac],
   ["linux", linux],
@@ -94,6 +95,83 @@ describe("platform-sealed R3 releases", () => {
       /nightly-linux\.yml/,
     );
     assert.match(unpublishableReason(complete, seals, plan, "d".repeat(40)) ?? "", /another build/);
+  });
+
+  it("publishes with or without a complete Windows set, never with part of one", () => {
+    const required = [...uploaded(mac), ...uploaded(linux)];
+    const withWindows = new Map([...seals, ["windows", windows] as const]);
+    assert.deepEqual(releaseAssetNames(plan, "windows"), [
+      "R3-Code-0.1.14-nightly.20261127.5359.r3.1-x64.exe",
+    ]);
+    assert.isUndefined(unpublishableReason(draft(required), seals, plan, sourceCommit));
+    assert.isUndefined(
+      unpublishableReason(
+        draft([...required, ...uploaded(windows)]),
+        withWindows,
+        plan,
+        sourceCommit,
+      ),
+    );
+    // The installer without its seal: an interrupted Windows draft step.
+    assert.match(
+      unpublishableReason(
+        draft([
+          ...required,
+          ...uploaded(windows).filter(({ name }) => name === plan.windowsInstaller),
+        ]),
+        seals,
+        plan,
+        sourceCommit,
+      ) ?? "",
+      /windows set is not sealed/,
+    );
+    // The seal without the installer it lists.
+    assert.match(
+      unpublishableReason(
+        draft([
+          ...required,
+          ...uploaded(windows).filter(({ name }) => name !== plan.windowsInstaller),
+        ]),
+        withWindows,
+        plan,
+        sourceCommit,
+      ) ?? "",
+      /x64\.exe is missing/,
+    );
+    assert.match(
+      unpublishableReason(
+        draft([...required, ...uploaded(windows)]),
+        new Map([...seals, ["windows", { ...windows, sourceCommit: "d".repeat(40) }] as const]),
+        plan,
+        sourceCommit,
+      ) ?? "",
+      /windows seal belongs to another build/,
+    );
+    // Windows never updates itself, so no Windows feed is a release asset.
+    for (const feed of ["nightly.yml", "latest.yml", `${plan.windowsInstaller}.blockmap`]) {
+      assert.match(
+        unpublishableReason(
+          draft([...required, { name: feed, size: 1, digest: sha256(feed), state: "uploaded" }]),
+          seals,
+          plan,
+          sourceCommit,
+        ) ?? "",
+        /not an R3 release asset/,
+      );
+    }
+    // Still required: Windows never stands in for macOS or Linux.
+    assert.match(
+      unpublishableReason(
+        draft([...uploaded(mac), ...uploaded(windows)]),
+        new Map([
+          ["mac", mac],
+          ["windows", windows],
+        ]),
+        plan,
+        sourceCommit,
+      ) ?? "",
+      /linux set is not sealed/,
+    );
   });
 });
 
@@ -151,7 +229,7 @@ it.effect("a draft interrupted mid-upload cannot be published until both platfor
       const node = path.dirname(yield* HostProcess.ExecutablePath);
       const env = { PATH: `${bin}:${node}:/usr/bin:/bin`, FAKE_GH_STATE: state };
       const outputs = new Map<R3Platform, string>();
-      for (const platform of ["mac", "linux"] as const) {
+      for (const platform of ["mac", "linux", "windows"] as const) {
         const output = path.join(root, platform);
         yield* fs.makeDirectory(output);
         for (const name of releaseAssetNames(plan, platform)) {
@@ -172,6 +250,12 @@ it.effect("a draft interrupted mid-upload cannot be published until both platfor
         fs
           .readFileString(state)
           .pipe(Effect.map((raw) => (JSON.parse(raw) as { uploads: Array<string> }).uploads));
+
+      // Windows only joins a draft that a required platform made.
+      const windowsFirst = yield* Effect.result(draftFor(windows));
+      assert.isTrue(Result.isFailure(windowsFirst));
+      if (Result.isFailure(windowsFirst))
+        assert.include(String(windowsFirst.failure), "draft the macOS or Linux set first");
 
       const interrupted = yield* Effect.result(
         draftFor(linux, { FAKE_GH_FAIL_UPLOAD: plan.linuxMetadata }),
@@ -199,6 +283,18 @@ it.effect("a draft interrupted mid-upload cannot be published until both platfor
       const before = (yield* uploads()).length;
       yield* draftFor(linux);
       assert.equal((yield* uploads()).length, before);
+
+      // An interrupted Windows step blocks publishing until it is finished.
+      const partialWindows = yield* Effect.result(
+        draftFor(windows, { FAKE_GH_FAIL_UPLOAD: "r3-release-windows.json" }),
+      );
+      assert.isTrue(Result.isFailure(partialWindows));
+      const blocked = yield* Effect.result(publishRelease(plan, linux, env));
+      assert.isTrue(Result.isFailure(blocked));
+      if (Result.isFailure(blocked))
+        assert.include(String(blocked.failure), "windows set is not sealed");
+      yield* draftFor(windows);
+      assert.equal((yield* uploads()).at(-1), "r3-release-windows.json");
 
       const url = yield* publishRelease(plan, linux, env);
       assert.equal(url, `https://example.test/${plan.tag}`);

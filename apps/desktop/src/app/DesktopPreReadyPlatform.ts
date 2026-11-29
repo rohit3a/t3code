@@ -56,20 +56,27 @@ function resolvePackagedR3AppFlavor(): "r3" | undefined {
   }
 }
 
-export const resolveEarlyLinuxElectronOptionsFromProcess = (
+function resolveEarlyLinuxProcessEnv(): NodeJS.ProcessEnv {
+  return !process.env.T3CODE_APP_FLAVOR?.trim() && resolvePackagedR3AppFlavor() === "r3"
+    ? { ...process.env, T3CODE_APP_FLAVOR: "r3" }
+    : process.env;
+}
+
+const resolveEarlyLinuxElectronOptionsFromEnv = (
   homeDirectory: string,
-): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions => {
-  const env =
-    process.env.T3CODE_APP_FLAVOR === undefined && resolvePackagedR3AppFlavor() === "r3"
-      ? { ...process.env, T3CODE_APP_FLAVOR: "r3" }
-      : process.env;
-  return DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
+  env: NodeJS.ProcessEnv,
+): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
+  DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
     env,
     homeDirectory,
     joinPath: NodePath.posix.join,
     readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
   });
-};
+
+export const resolveEarlyLinuxElectronOptionsFromProcess = (
+  homeDirectory: string,
+): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
+  resolveEarlyLinuxElectronOptionsFromEnv(homeDirectory, resolveEarlyLinuxProcessEnv());
 
 export class DesktopPreReadyElectronOptions extends Context.Service<
   DesktopPreReadyElectronOptions,
@@ -97,12 +104,15 @@ export const make = Effect.gen(function* () {
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
         : null;
+    const earlyLinuxEnv = platform === "linux" ? resolveEarlyLinuxProcessEnv() : null;
     const linux =
-      platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory) : null;
+      earlyLinuxEnv !== null
+        ? resolveEarlyLinuxElectronOptionsFromEnv(homeDirectory, earlyLinuxEnv)
+        : null;
 
-    if (linux !== null) {
+    if (linux !== null && earlyLinuxEnv !== null) {
       DesktopEarlyElectronStartup.restoreEarlyLinuxDeviceScaleFactor({
-        env: process.env,
+        env: earlyLinuxEnv,
         homeDirectory,
         joinPath: NodePath.posix.join,
         commandLine: Electron.app.commandLine,

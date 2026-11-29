@@ -26,8 +26,11 @@ Use Node 26.13.1 and pnpm.
 git clone https://github.com/rohit3a/t3code.git r3code && cd r3code
 git switch feat/bots-v1
 pnpm install
+cp .env.example .env                    # optional: turns on T3 Connect, as in releases
 T3CODE_APP_FLAVOR=r3 pnpm dev:desktop   # the R3 desktop app, built from source
 ```
+
+Release builds take T3 Connect's public settings from upstream's `.env.example`, so R3 Code signs in to T3 Connect like official T3 Code.
 
 Without `T3CODE_APP_FLAVOR=r3`, the dev scripts run stock T3 Code. The installed R3 Code keeps its data in `~/.r3-code` and serves on port 3774, so it runs next to an installed T3 Code, which uses `~/.t3` and port 3773. Never point R3 at T3 Code's data. If your shell exports `T3CODE_HOME=~/.t3`, as T3 Code's own terminals do, unset it first.
 

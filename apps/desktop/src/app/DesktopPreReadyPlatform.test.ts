@@ -125,6 +125,86 @@ describe("DesktopPreReadyPlatform", () => {
   });
 
   it.effect.each([
+    { appFlavor: undefined, t3Home: undefined, label: "T3CODE_HOME unset" },
+    {
+      appFlavor: undefined,
+      t3Home: "/home/alice/.t3",
+      label: "T3CODE_HOME inherited official T3 home",
+    },
+    {
+      appFlavor: "",
+      t3Home: "/home/alice/.t3",
+      label: "empty T3CODE_APP_FLAVOR with inherited T3CODE_HOME",
+    },
+    {
+      appFlavor: "   ",
+      t3Home: "/home/alice/.t3",
+      label: "whitespace T3CODE_APP_FLAVOR with inherited T3CODE_HOME",
+    },
+  ])("isolates packaged R3 Linux scaling from official T3 ($label)", ({ appFlavor, t3Home }) => {
+    vi.stubEnv("T3CODE_APP_FLAVOR", appFlavor);
+    vi.stubEnv("T3CODE_HOME", t3Home);
+    vi.stubEnv("VITE_DEV_SERVER_URL", "");
+    const packagedManifestPath = "/tmp/.mount_T3/resources/app.asar/package.json";
+    const officialScalePath = "/home/alice/.t3/userdata/linux-device-scale-factor";
+    const r3ScalePath = "/home/alice/.r3-code/userdata/linux-device-scale-factor";
+    const files = new Map<string, string>([
+      [packagedManifestPath, JSON.stringify({ t3codeAppFlavor: "r3" })],
+      [officialScalePath, "2"],
+    ]);
+    const reads: Array<string> = [];
+    const writes: Array<string> = [];
+    const commandLine = new Map<string, string>();
+    readFileSyncMock.mockImplementation((path: string) => {
+      reads.push(path);
+      const contents = files.get(path);
+      if (contents === undefined) throw new Error("ENOENT");
+      return contents;
+    });
+    writeFileSyncMock.mockImplementation((path: string, contents: string | Buffer) => {
+      writes.push(path);
+      files.set(path, String(contents));
+    });
+    hasSwitchMock.mockImplementation((name: string) => commandLine.has(name));
+    getSwitchValueMock.mockImplementation((name: string) => commandLine.get(name) ?? "");
+    appendSwitchMock.mockImplementation((name: string, value: string) => {
+      commandLine.set(name, value);
+    });
+
+    const provideEnv = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provide(DesktopConfig.layerTest({})),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.HomeDirectory, "/home/alice"),
+      );
+
+    return Effect.gen(function* () {
+      // Without a saved R3 scale, packaged R3 must ignore official T3 Code's saved scale.
+      yield* provideEnv(DesktopPreReadyPlatform.make);
+      assert.isUndefined(commandLine.get("force-device-scale-factor"));
+      assert.equal(
+        reads.filter((path) => path === packagedManifestPath).length,
+        1,
+        "packaged manifest should be read once per startup",
+      );
+
+      // Saving an explicit R3 scale must write under ~/.r3-code and leave ~/.t3 untouched.
+      commandLine.set("force-device-scale-factor", "1.5");
+      yield* provideEnv(DesktopPreReadyPlatform.make);
+      assert.equal(files.get(r3ScalePath), "1.5");
+      assert.equal(files.get(officialScalePath), "2");
+      assert.isFalse(reads.some((path) => path.startsWith("/home/alice/.t3/")));
+      assert.isFalse(writes.some((path) => path.startsWith("/home/alice/.t3/")));
+
+      // Relaunching without the switch restores the saved R3 scale from ~/.r3-code.
+      commandLine.clear();
+      yield* provideEnv(DesktopPreReadyPlatform.make);
+      assert.equal(commandLine.get("force-device-scale-factor"), "1.5");
+      assert.isFalse(reads.some((path) => path.startsWith("/home/alice/.t3/")));
+    }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+  });
+
+  it.effect.each([
     { previousEntry: undefined, label: "missing" },
     { previousEntry: 'Exec="/Applications/deleted-previous.AppImage" %U', label: "stale" },
   ])("prepares a $label Linux desktop entry before startup yields", ({ previousEntry }) => {

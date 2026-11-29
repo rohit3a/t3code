@@ -65,6 +65,7 @@
     "release:smoke": "node scripts/release-smoke.ts",
     "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules apps/*/dist apps/*/dist-electron packages/*/dist .vite-plus apps/*/.vite-plus packages/*/.vite-plus",
     "r3:release": "node scripts/r3-release.ts",
+    "r3:release:windows": "node scripts/r3-release-windows.ts",
     "r3:update": "node scripts/r3-update.ts",
     "r3:install-linux": "node scripts/r3-linux-install.ts",
     "r3:migrate-upstream-sync": "node scripts/r3-migrate-upstream-sync.ts",

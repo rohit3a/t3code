@@ -29,6 +29,7 @@ import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import { readR3ReleaseFeed } from "@t3tools/shared/r3ReleaseFeed";
+import { r3BackendHomeEnv } from "../r3/stateHome.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
@@ -582,6 +583,11 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ELECTRON_RUN_AS_NODE: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_APP_FLAVOR: environment.appFlavor,
+        ...r3BackendHomeEnv(
+          environment.appFlavor,
+          (yield* HostProcess.Environment).T3CODE_HOME,
+          environment.baseDir,
+        ),
         T3CODE_R3_RELEASE_FEED: input.r3ReleaseFeed ? "1" : undefined,
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,

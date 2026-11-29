@@ -997,18 +997,19 @@ it.effect("workflow recorder redacts password otp api-key token and card secrets
           attributes: { type: "text", autocomplete: "new-password" },
           secret: "new-password-value",
         },
-        { attributes: { type: "text", autocomplete: "one-time-code" }, secret: "123456" },
+        { attributes: { type: "text", autocomplete: "one-time-code" }, secret: "otp-123456" },
         { attributes: { type: "text", autocomplete: "cc-number" }, secret: "4242424242424242" },
-        { attributes: { type: "text", autocomplete: "cc-csc" }, secret: "123" },
+        { attributes: { type: "text", autocomplete: "cc-csc" }, secret: "csc-123" },
         { attributes: { type: "text", name: "api_key" }, secret: "sk-live-secret" },
-        { attributes: { type: "text", id: "login_otp" }, secret: "987654" },
+        { attributes: { type: "text", id: "login_otp" }, secret: "otp-987654" },
         { attributes: { type: "text", name: "passcode" }, secret: "passcode-value" },
         { attributes: { type: "text", name: "user_secret" }, secret: "secret-value" },
         { attributes: { type: "text", name: "auth_token" }, secret: "token-value" },
-        { attributes: { type: "text", "aria-label": "One time code" }, secret: "654321" },
+        { attributes: { type: "text", "aria-label": "One time code" }, secret: "otp-654321" },
         { attributes: { type: "text", name: "cc-number" }, secret: "5555555555554444" },
-        { attributes: { type: "text", "aria-label": "CVV" }, secret: "456" },
+        { attributes: { type: "text", "aria-label": "CVV" }, secret: "cvv-456" },
       ];
+      // Letters keep a secret from matching by chance inside a random token or a timestamp.
       for (const { attributes, secret } of cases) {
         const field = workflowFakeElement(document, { tagName: "input", attributes });
         field.value = secret;

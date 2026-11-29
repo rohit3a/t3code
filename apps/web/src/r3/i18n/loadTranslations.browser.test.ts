@@ -12,6 +12,7 @@ const previousCopy = {
   fr: ["Suggestions de mentions", "Restauration de R3 Code", "Bienvenue dans R3 Code"],
   ja: ["メンションの候補", "R3 Code を復元中", "R3 Code へようこそ"],
   ko: ["멘션 추천", "R3 Code 복원 중", "R3 Code에 오신 것을 환영합니다"],
+  pl: ["Sugestie wzmianek", "Przywracanie R3 Code", "Witaj w R3 Code"],
   "pt-BR": ["Sugestões de menção", "Restaurando o R3 Code", "Boas-vindas ao R3 Code"],
   ru: ["Варианты упоминаний", "Восстановление R3 Code", "Добро пожаловать в R3 Code"],
   sv: ["Förslag på omnämnanden", "Återställer R3 Code", "Välkommen till R3 Code"],

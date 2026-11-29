@@ -7,6 +7,7 @@ import { launchR3UpdaterLinuxArgs } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import { verifyLinuxReleaseArtifacts } from "../r3-release/linux.ts";
@@ -17,6 +18,7 @@ import {
   inspectAppImage,
   isR3DesktopEntry,
   linuxInstallPaths,
+  makeSmokeTempDir,
   parseStatPpid,
   profileMainPid,
   renderLauncherEntry,
@@ -333,4 +335,191 @@ describe("R3 Linux builder", () => {
     assert.equal(args.filter((arg) => arg === "--volume=/work/source:/work/source").length, 1);
     assert.deepEqual(args.slice(-3), ["r3code-linux-builder:abc", "pnpm", "install"]);
   });
+});
+
+describe("R3 Linux smoke temp directory", () => {
+  const assertFitsUnixSunPath = (home: string) => {
+    // Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL (107 usable UTF-8 bytes).
+    for (const suffix of [
+      "/scoped_dirXXXXXX/SingletonSocket",
+      "/.org.chromium.Chromium.XXXXXX/SingletonSocket",
+    ]) {
+      assert.isAtMost(
+        Buffer.byteLength(`${home}${suffix}`, "utf8"),
+        107,
+        `${home}${suffix} must fit in Linux AF_UNIX sun_path`,
+      );
+    }
+  };
+
+  // Pick a verified short base where `<base>/r3-s-XXXXXX/fb` stays within the 38-byte base limit.
+  const makeShortFixtureRoot = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    for (const base of ["/tmp", "/var/tmp"]) {
+      const real = yield* fs.realPath(base).pipe(Effect.option);
+      if (
+        Option.isNone(real) ||
+        Buffer.byteLength(path.join(real.value, "r3-s-XXXXXX", "fb"), "utf8") > 38
+      ) {
+        continue;
+      }
+      const dir = yield* fs
+        .makeTempDirectoryScoped({ directory: real.value, prefix: "r3-s-" })
+        .pipe(Effect.option);
+      if (Option.isSome(dir)) return yield* fs.realPath(dir.value);
+    }
+    return assert.fail("expected /tmp or /var/tmp to resolve to a short writable directory");
+  });
+
+  it.effect("stays on a short caller TMPDIR and removes it when the scope closes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const shortBase = yield* makeShortFixtureRoot;
+        let createdHome = "";
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const home = yield* makeSmokeTempDir().pipe(
+              Effect.provideService(HostProcess.Environment, { TMPDIR: shortBase }),
+            );
+            createdHome = home;
+            assert.equal(path.dirname(home), shortBase);
+            assert.isTrue(path.basename(home).startsWith("r3-update-smoke-"));
+            assert.isTrue(yield* fs.exists(home));
+            assertFitsUnixSunPath(home);
+          }),
+        );
+        assert.isFalse(yield* fs.exists(createdHome));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "falls back to a short base when TMPDIR is too long directly, via symlink, or in UTF-8 bytes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const shortRoot = yield* makeShortFixtureRoot;
+          const shortFallback = path.join(shortRoot, "fb");
+          const longDir = path.join(shortRoot, "a".repeat(55));
+          yield* fs.makeDirectory(shortFallback, { recursive: true });
+          yield* fs.makeDirectory(longDir, { recursive: true });
+
+          const symlinkToLong = path.join(shortRoot, "l");
+          yield* fs.symlink(longDir, symlinkToLong);
+
+          // 12 three-byte UTF-8 chars: short in JS UTF-16 code units, too long in UTF-8 bytes.
+          const multibyteDir = path.join(shortRoot, "あ".repeat(12));
+          yield* fs.makeDirectory(multibyteDir, { recursive: true });
+
+          // Exact boundary: 107 - 46 (Chromium suffix) - 23 (/r3-update-smoke-XXXXXX) = 38 bytes.
+          const atLimit = path.join(
+            shortRoot,
+            "x".repeat(38 - Buffer.byteLength(shortRoot, "utf8") - 1),
+          );
+          const overLimit = `${atLimit}x`;
+          yield* fs.makeDirectory(atLimit, { recursive: true });
+          yield* fs.makeDirectory(overLimit, { recursive: true });
+
+          const atLimitHome = yield* makeSmokeTempDir([shortFallback]).pipe(
+            Effect.provideService(HostProcess.Environment, { TMPDIR: atLimit }),
+          );
+          assert.equal(path.dirname(atLimitHome), atLimit);
+          assert.equal(
+            Buffer.byteLength(
+              `${atLimitHome}/.org.chromium.Chromium.XXXXXX/SingletonSocket`,
+              "utf8",
+            ),
+            107,
+          );
+
+          for (const candidate of [overLimit, longDir, symlinkToLong, multibyteDir]) {
+            const home = yield* makeSmokeTempDir([shortFallback]).pipe(
+              Effect.provideService(HostProcess.Environment, { TMPDIR: candidate }),
+            );
+            assert.equal(path.dirname(home), shortFallback);
+            assertFitsUnixSunPath(home);
+          }
+
+          // Default fallback list resolves to a short system temp dir (/tmp or /var/tmp).
+          const defaultHome = yield* makeSmokeTempDir().pipe(
+            Effect.provideService(HostProcess.Environment, { TMPDIR: longDir }),
+          );
+          assert.notEqual(path.dirname(defaultHome), longDir);
+          assertFitsUnixSunPath(defaultHome);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "skips missing, non-directory, unwritable, and too-long fallbacks and fails cleanly when none fit",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const shortRoot = yield* makeShortFixtureRoot;
+          const longDir = path.join(shortRoot, "b".repeat(55));
+          const shortFallback = path.join(shortRoot, "fb");
+          const notADir = path.join(shortRoot, "file");
+          const missing = path.join(shortRoot, "missing");
+          yield* fs.makeDirectory(longDir, { recursive: true });
+          yield* fs.makeDirectory(shortFallback, { recursive: true });
+          yield* fs.writeFileString(notADir, "not a directory");
+
+          // Long TMPDIR skips missing, non-dir, and too-long fallbacks to land on shortFallback.
+          const home = yield* makeSmokeTempDir([missing, notADir, longDir, shortFallback]).pipe(
+            Effect.provideService(HostProcess.Environment, { TMPDIR: longDir }),
+          );
+          assert.equal(path.dirname(home), shortFallback);
+          assertFitsUnixSunPath(home);
+
+          // Unset/empty TMPDIR honors short TMP before fallbacks.
+          const fromTmp = yield* makeSmokeTempDir([missing]).pipe(
+            Effect.provideService(HostProcess.Environment, { TMPDIR: "", TMP: shortFallback }),
+          );
+          assert.equal(path.dirname(fromTmp), shortFallback);
+          assertFitsUnixSunPath(fromTmp);
+
+          // Unwritable short TMPDIR (when not root) falls back and surfaces the real OS error if all fail.
+          if ((yield* HostProcess.UserId) !== 0) {
+            const readOnlyDir = path.join(shortRoot, "ro");
+            yield* fs.makeDirectory(readOnlyDir);
+            yield* fs.chmod(readOnlyDir, 0o555);
+            yield* Effect.addFinalizer(() => fs.chmod(readOnlyDir, 0o755).pipe(Effect.ignore));
+
+            const fromReadOnly = yield* makeSmokeTempDir([shortFallback]).pipe(
+              Effect.provideService(HostProcess.Environment, { TMPDIR: readOnlyDir }),
+            );
+            assert.equal(path.dirname(fromReadOnly), shortFallback);
+            assertFitsUnixSunPath(fromReadOnly);
+
+            const readOnlyFailed = yield* makeSmokeTempDir([missing]).pipe(
+              Effect.provideService(HostProcess.Environment, { TMPDIR: readOnlyDir }),
+              Effect.result,
+            );
+            assert.isTrue(Result.isFailure(readOnlyFailed));
+            if (Result.isFailure(readOnlyFailed)) {
+              assert.include(String(readOnlyFailed.failure), "create R3 smoke temp directory");
+              assert.include(String(readOnlyFailed.failure), "last error:");
+            }
+          }
+
+          // No usable short directory fails cleanly with UpdateError instead of creating in longDir.
+          const failed = yield* makeSmokeTempDir([missing, notADir, longDir]).pipe(
+            Effect.provideService(HostProcess.Environment, { TMPDIR: longDir }),
+            Effect.result,
+          );
+          assert.isTrue(Result.isFailure(failed));
+          if (Result.isFailure(failed)) {
+            assert.include(String(failed.failure), "create R3 smoke temp directory");
+          }
+          assert.deepEqual(yield* fs.readDirectory(longDir), []);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

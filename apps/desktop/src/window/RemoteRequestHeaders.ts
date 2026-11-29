@@ -2,6 +2,8 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as Result from "effect/Result";
 import type * as Electron from "electron";
 
+import { installR3ClerkCors } from "../r3/clerkNativeOrigin.ts";
+
 // `*://` matches only http and https, so WebSocket schemes are listed separately.
 const REMOTE_REQUEST_URL_PATTERNS = ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"];
 
@@ -11,6 +13,8 @@ export interface MainWindowRequestHeaderPolicy {
   readonly clerkFrontendApiHostname?: string | undefined;
   readonly devServerOrigin?: string | undefined;
   readonly isDevelopment: boolean;
+  /** R3 reaches Clerk as a native client, without its own origin; see ../r3/clerkNativeOrigin. */
+  readonly clerkAsNativeClient?: boolean | undefined;
 }
 
 export interface MainWindowRequestHeaderDetails {
@@ -75,7 +79,7 @@ function shouldPreserveOriginHeader(policy: MainWindowRequestHeaderPolicy, url: 
     policy.clerkFrontendApiHostname !== undefined &&
     hostname === normalizeHostname(policy.clerkFrontendApiHostname)
   ) {
-    return true;
+    return policy.clerkAsNativeClient !== true;
   }
   if (!policy.isDevelopment) return false;
   if (policy.devServerOrigin !== undefined && toHttpOrigin(url) === policy.devServerOrigin) {
@@ -116,14 +120,23 @@ export function installMainWindowRemoteRequestHeaderPolicy(
   session: Pick<Electron.Session, "webRequest">,
   policy: MainWindowRequestHeaderPolicy,
 ): () => void {
+  const r3ClerkCors =
+    policy.clerkAsNativeClient && policy.clerkFrontendApiHostname
+      ? installR3ClerkCors(session, {
+          ...policy,
+          clerkFrontendApiHostname: policy.clerkFrontendApiHostname,
+        })
+      : undefined;
   session.webRequest.onBeforeSendHeaders(
     { urls: REMOTE_REQUEST_URL_PATTERNS },
     (details, callback) => {
+      r3ClerkCors?.noteRequest(details);
       const requestHeaders = stripDesktopOriginHeaders(policy, details);
       callback(requestHeaders === undefined ? {} : { requestHeaders });
     },
   );
   return () => {
     session.webRequest.onBeforeSendHeaders(null);
+    r3ClerkCors?.detach();
   };
 }

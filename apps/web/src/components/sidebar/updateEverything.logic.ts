@@ -14,6 +14,7 @@ import { compareSemverVersions } from "@t3tools/shared/semver";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
+import { isOtherAppServer } from "~/r3/otherAppServer";
 import {
   resolveServerSelfUpdateCapability,
   resolveVersionMismatch,
@@ -336,6 +337,7 @@ export function collectChannelSwitchTargets(
   for (const machine of machines) {
     const config = machine.serverConfig;
     if (machine.hostedByThisApp) continue;
+    if (isOtherAppServer(config?.environment.serverVersion, release.version)) continue;
     const skip = (reason: string) =>
       skipped.push({ environmentId: machine.environmentId, label: machine.label, reason });
     const target = (
@@ -424,6 +426,7 @@ export function awaitsTrackSwitch(
   return (
     !machine.hostedByThisApp &&
     config !== null &&
+    !isOtherAppServer(config.environment.serverVersion) &&
     !isOnTrack(config.environment.serverVersion, channel) &&
     !("skip" in trackSwitchMove(config, false, m))
   );

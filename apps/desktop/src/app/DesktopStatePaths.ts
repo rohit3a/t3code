@@ -1,5 +1,7 @@
 import * as Option from "effect/Option";
 
+import { isOfficialT3Home } from "../r3/stateHome.ts";
+
 const DESKTOP_APP_FLAVORS = ["standard", "r3"] as const;
 export type DesktopAppFlavor = (typeof DESKTOP_APP_FLAVORS)[number];
 
@@ -29,7 +31,7 @@ export function resolveDesktopBaseDir(input: {
   // would inherit T3 Code's data directory. R3 never uses it.
   const configured = Option.filter(
     normalizeConfiguredBaseDir(input.t3Home),
-    (dir) => input.appFlavor !== "r3" || dir.replace(/[\\/]+$/, "") !== officialHome,
+    (dir) => input.appFlavor !== "r3" || !isOfficialT3Home(dir, officialHome),
   );
   return Option.getOrElse(configured, () =>
     input.appFlavor === "r3" ? input.joinPath(input.homeDirectory, ".r3-code") : officialHome,

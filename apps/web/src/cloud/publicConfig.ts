@@ -126,15 +126,6 @@ export function hasCloudPublicConfig(): boolean {
   }
 }
 
-export function isR3CodeDesktopBrand(): boolean {
-  if (typeof window === "undefined") return false;
-  return window.desktopBridge?.getAppBranding?.()?.baseName === "R3 Code";
-}
-
-export function isCloudConnectUiEnabled(): boolean {
-  return !isR3CodeDesktopBrand() && hasCloudPublicConfig();
-}
-
 export function resolveRelayClerkTokenOptions() {
   const { clerkJwtTemplate } = resolveCloudPublicConfig();
   if (!clerkJwtTemplate) {
