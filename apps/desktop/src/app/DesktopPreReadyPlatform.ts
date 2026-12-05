@@ -17,6 +17,8 @@ import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import { trimmedString } from "./DesktopConfig.ts";
 import { resolveDesktopAppBranding } from "./DesktopEnvironment.ts";
 import {
+  appImageUrlHandlerPath,
+  renderAppImageUrlHandler,
   renderUrlHandlerDesktopEntry,
   replacedVersionedAppImagePath,
 } from "./DesktopLinuxUrlHandler.ts";
@@ -173,6 +175,29 @@ export const make = Effect.gen(function* () {
             }
           } catch {}
         }
+        let execTarget =
+          Option.getOrUndefined(linuxDesktopEntryConfig.launcherPath) ?? process.execPath;
+        if (Option.isNone(linuxDesktopEntryConfig.launcherPath) && Option.isSome(appImagePath)) {
+          const handlerPath = appImageUrlHandlerPath(
+            applicationsDir,
+            linux.linuxDesktopEntryName,
+            NodePath.posix.join,
+          );
+          // Only the instance holding the single-instance lock records itself, after startup.
+          if (!NodeFS.existsSync(handlerPath)) {
+            NodeFS.mkdirSync(NodePath.posix.dirname(handlerPath), { recursive: true });
+            NodeFS.writeFileSync(
+              handlerPath,
+              renderAppImageUrlHandler({
+                appImagePath: appImagePath.value,
+                executablePath: process.execPath,
+                pid: process.pid,
+              }),
+              { encoding: "utf8", mode: 0o755 },
+            );
+          }
+          execTarget = handlerPath;
+        }
         NodeFS.writeFileSync(
           desktopEntryPath,
           renderUrlHandlerDesktopEntry({
@@ -181,13 +206,7 @@ export const make = Effect.gen(function* () {
               appVersion: Electron.app.getVersion(),
               flavor: linux.appFlavor,
             }).displayName,
-            execTarget:
-              Option.getOrUndefined(
-                Option.orElse(
-                  linuxDesktopEntryConfig.launcherPath,
-                  () => linuxDesktopEntryConfig.appImagePath,
-                ),
-              ) ?? process.execPath,
+            execTarget,
             scheme: linux.appProtocol,
             ...(iconPath === undefined ? {} : { iconPath }),
           }),

@@ -203,16 +203,6 @@
   "bc4120ac9dae21fa": ["Se ejecuta en: ", ["mode"]],
   "e1491e5aac31af7e": ["Next: ", ["time"]],
   "5edda7757ba72718": ["Last: ", ["time"]],
-  "53df0600313b6fc3": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " run"],
-        "other": [["count"], " runs"]
-      }
-    ]
-  ],
   "27999f2706fc7502": ["Pre-filled from playbook: ", ["title"]],
   "0df700b5cc452aa1": "Schedule title",
   "ed57f5663aa63a4c": "Morning triage",
