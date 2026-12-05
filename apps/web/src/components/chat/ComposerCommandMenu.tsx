@@ -172,7 +172,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
         {item.renderOption({
           optionId,
           isActive,
-          onHighlight: () => onPointerHighlight(item.id),
+          onHighlight: () => props.onHighlightedItemChange(item.id),
           onSelect: () => props.onSelect(item),
         })}
       </Fragment>
